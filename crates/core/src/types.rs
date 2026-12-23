@@ -172,6 +172,17 @@ pub struct ForeignKey {
     pub references: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexInfo {
+    pub name: String,
+    /// The columns in the order of the index. A part can also be an expression.
+    pub columns: Vec<String>,
+    pub unique: bool,
+    pub primary: bool,
+    /// The index contains only the rows with this condition.
+    pub condition: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ResultSet {
     pub columns: Vec<String>,

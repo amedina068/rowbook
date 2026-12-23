@@ -279,6 +279,15 @@ fn trimmed(sql: &str, range: Range<usize>) -> Range<usize> {
     start..start + text.trim().len()
 }
 
+/// The text after the last `WHERE` that is not in a comment, a text, or a name. For the statement of
+/// a partial index, this is its condition.
+pub(crate) fn last_condition(sql: &str) -> Option<String> {
+    let tokens = scan(sql, Dialect::Sqlite);
+    let mut words = tokens.into_iter().rev();
+    let (_, range) = words.find(|(token, _)| *token == Token::Word("WHERE".into()))?;
+    Some(sql[range.end..].trim().to_string())
+}
+
 /// The statement at the cursor. Between two statements, this is the statement before the cursor.
 pub fn statement_at(sql: &str, cursor: usize, dialect: Dialect) -> Option<Range<usize>> {
     let statements = split(sql, dialect);

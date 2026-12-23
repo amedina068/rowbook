@@ -24,6 +24,7 @@ pub use error::{Error, Result};
 pub use filter::{Filter, FilterOp, Sort, TableQuery};
 pub use queries::{LastItem, QueryStore, SavedQuery};
 pub use types::{
-    ColumnInfo, Databases, DbObject, Dialect, ForeignKey, ObjectKind, ResultSet, TableRef, Value,
+    ColumnInfo, Databases, DbObject, Dialect, ForeignKey, IndexInfo, ObjectKind, ResultSet,
+    TableRef, Value,
 };
 pub use uuid::Uuid;

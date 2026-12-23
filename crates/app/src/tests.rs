@@ -1190,3 +1190,27 @@ fn the_user_gives_a_query_a_name(cx: &mut TestAppContext) {
     app.keys("secondary-z secondary-z secondary-z");
     assert_eq!(state(&mut app).1, "select 'é';\nselect 2");
 }
+
+#[gpui_kit::test]
+fn the_structure_takes_the_place_of_the_rows(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.open("people");
+    app.focus_table();
+    app.select(0, 1);
+    app.keys("enter");
+    app.type_text("Zoe");
+    app.keys("secondary-d");
+    app.wait("the structure", |app, cx| {
+        let workspace = app.read(cx).workspace().unwrap().read(cx);
+        workspace.active_table().unwrap().read(cx).shows_structure()
+    });
+    // The change waits, and Escape shows the rows again.
+    assert_eq!(app.change_count(), 1);
+    app.keys("escape");
+    let shows = |app: &mut Harness| {
+        app.workspace(|w, _, cx| w.active_table().unwrap().read(cx).shows_structure())
+    };
+    assert!(!shows(&mut app));
+    app.keys("secondary-z");
+    assert_eq!(app.change_count(), 0);
+}

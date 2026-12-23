@@ -269,11 +269,35 @@ async fn keys_and_pages(target: Target) {
     assert_eq!(columns[0].primary_key, Some(2));
     assert_eq!(columns[1].primary_key, Some(1));
 
-    let keys = db.foreign_keys(&find(&child)).await.unwrap();
+    let table = find(&child);
+    let keys = db.foreign_keys(&table).await.unwrap();
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].columns, ["y", "x"]);
     assert_eq!(keys[0].references, ["b", "a"]);
     assert_eq!(keys[0].table.name, parent);
+
+    let child = dialect.quote_ident(&child);
+    let mut create = vec![
+        format!("CREATE UNIQUE INDEX one_{id} ON {child} (y, x)"),
+        format!("CREATE INDEX two_{id} ON {child} (x)"),
+    ];
+    if dialect != Dialect::MySql {
+        create[1].push_str(" WHERE y > 5");
+    }
+    for sql in create {
+        db.query(&sql, 1).await.unwrap();
+    }
+    let indexes = db.indexes(&table).await.unwrap();
+    let index = |start: &str| indexes.iter().find(|i| i.name.starts_with(start)).unwrap();
+    assert_eq!(index("one_").columns, ["y", "x"]);
+    assert!(index("one_").unique && !index("one_").primary);
+    assert_eq!(index("two_").columns, ["x"]);
+    assert!(!index("two_").unique);
+    let condition = (dialect != Dialect::MySql).then(|| "y > 5".to_string());
+    assert_eq!(index("two_").condition, condition);
+    let parent_indexes = db.indexes(&find(&parent)).await.unwrap();
+    assert!(parent_indexes[0].primary && parent_indexes[0].unique);
+    assert_eq!(parent_indexes[0].columns, ["b", "a"]);
 
     for descending in [false, true] {
         let mut page = TableQuery::new(find(&parent));
