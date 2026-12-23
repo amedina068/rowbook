@@ -21,12 +21,8 @@ fn scan(sql: &str, dialect: Dialect) -> Vec<(Token, Range<usize>)> {
         let start = at;
         let rest = &sql[at..];
         let byte = bytes[at];
-        if rest.starts_with("--") && (dialect != Dialect::MySql || mysql_dash_comment(rest))
-            || (byte == b'#' && dialect == Dialect::MySql)
-        {
-            at += rest.find('\n').unwrap_or(rest.len());
-        } else if rest.starts_with("/*") {
-            at += block_comment_len(rest, dialect == Dialect::Postgres);
+        if let Some(len) = comment_len(rest, dialect) {
+            at += len;
             if dialect == Dialect::MySql && (rest.starts_with("/*!") || rest.starts_with("/*M!")) {
                 tokens.push((Token::ExecutableComment, start..at));
             }
@@ -46,10 +42,9 @@ fn scan(sql: &str, dialect: Dialect) -> Vec<(Token, Range<usize>)> {
             tokens.push((Token::Symbol('$'), start..at));
         } else if byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80 {
             let len = rest
-                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                .find(|c: char| !(is_name(c) || c == '$'))
                 .unwrap_or(rest.len());
-            // A character that is not ASCII and not alphanumeric, for example an emoji, has len 0.
-            at += len.max(rest.chars().next().map_or(1, char::len_utf8));
+            at += len;
             tokens.push((Token::Word(sql[start..at].to_uppercase()), start..at));
         } else {
             at += 1;
@@ -61,6 +56,34 @@ fn scan(sql: &str, dialect: Dialect) -> Vec<(Token, Range<usize>)> {
         }
     }
     tokens
+}
+
+/// All databases permit each character that is not ASCII in a name.
+fn is_name(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii()
+}
+
+/// The length of the comment at the start of the text.
+fn comment_len(rest: &str, dialect: Dialect) -> Option<usize> {
+    let mysql = dialect == Dialect::MySql;
+    if rest.starts_with("--") && (!mysql || mysql_dash_comment(rest))
+        || rest.starts_with('#') && mysql
+    {
+        // PostgreSQL also ends the comment at a carriage return.
+        let is_end = |c| c == '\n' || (c == '\r' && dialect == Dialect::Postgres);
+        return Some(rest.find(is_end).unwrap_or(rest.len()));
+    }
+    rest.starts_with("/*")
+        .then(|| block_comment_len(rest, dialect == Dialect::Postgres))
+}
+
+/// `true` if the text ends in a comment or in a quoted text that is still open.
+pub fn ends_in_comment_or_text(before: &str, dialect: Dialect) -> bool {
+    // A closed comment or text has no effect on a word that comes after it. An open one contains
+    // the word.
+    const MARK: &str = "tablero_mark";
+    let text = format!("{before} {MARK}");
+    !matches!(scan(&text, dialect).last(), Some((Token::Word(word), _)) if word == "TABLERO_MARK")
 }
 
 /// MySQL starts a `--` comment only if a space or a control character comes after it.
@@ -111,9 +134,7 @@ fn dollar_quoted_len(text: &str) -> Option<usize> {
     let tag_end = text[1..].find('$')? + 2;
     let tag = &text[..tag_end];
     let name = &tag[1..tag_end - 1];
-    if name.starts_with(|c: char| c.is_ascii_digit())
-        || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
-    {
+    if name.starts_with(|c: char| c.is_ascii_digit()) || !name.chars().all(is_name) {
         return None;
     }
     let body = text[tag_end..].find(tag);
@@ -122,6 +143,61 @@ fn dollar_quoted_len(text: &str) -> Option<usize> {
 
 /// The byte range of each statement, without the semicolon and the outer spaces.
 pub fn split(sql: &str, dialect: Dialect) -> Vec<Range<usize>> {
+    if dialect == Dialect::MySql && sql.lines().any(|line| delimiter(line).is_some()) {
+        return split_with_delimiters(sql);
+    }
+    split_at_semicolons(sql, dialect)
+}
+
+/// The new delimiter in a line such as `DELIMITER $$`. The `mysql` program reads this command, and
+/// the server does not know it.
+fn delimiter(line: &str) -> Option<&str> {
+    let mut words = line.split_whitespace();
+    let command = words.next()?;
+    command
+        .eq_ignore_ascii_case("DELIMITER")
+        .then(|| words.next())?
+}
+
+fn split_with_delimiters(sql: &str) -> Vec<Range<usize>> {
+    let mut statements = Vec::new();
+    let mut end = ";";
+    let (mut start, mut at) = (0, 0);
+    let mut push = |range: Range<usize>, end: &str| {
+        let shift = range.start;
+        if end == ";" {
+            let parts = split_at_semicolons(&sql[range], Dialect::MySql);
+            statements.extend(parts.into_iter().map(|r| r.start + shift..r.end + shift));
+        } else if !scan(&sql[range.clone()], Dialect::MySql).is_empty() {
+            statements.push(trimmed(sql, range));
+        }
+    };
+    while at < sql.len() {
+        let rest = &sql[at..];
+        let line = rest.lines().next().unwrap_or("");
+        let is_line_start = at == 0 || sql[..at].ends_with('\n');
+        if is_line_start && let Some(new) = delimiter(line) {
+            push(start..at, end);
+            end = new;
+            at += line.len();
+            start = at;
+        } else if end != ";" && rest.starts_with(end) {
+            push(start..at, end);
+            at += end.len();
+            start = at;
+        } else if let Some(len) = comment_len(rest, Dialect::MySql) {
+            at += len;
+        } else if rest.starts_with(['\'', '"', '`']) {
+            at += quoted_len(rest.as_bytes(), !rest.starts_with('`'));
+        } else {
+            at += rest.chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    push(start..sql.len(), end);
+    statements
+}
+
+fn split_at_semicolons(sql: &str, dialect: Dialect) -> Vec<Range<usize>> {
     let mut statements = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut start = 0;
@@ -232,12 +308,71 @@ pub fn risk(sql: &str, dialect: Dialect) -> Risk {
     let executable = tokens
         .iter()
         .any(|(token, _)| *token == Token::ExecutableComment);
-    let changes_rows = matches!(words.first(), Some(&"UPDATE" | &"DELETE"))
-        || (words.first() == Some(&"WITH") && has(&["UPDATE", "DELETE"]));
     Risk {
         writes: !read || executable,
-        no_where: changes_rows && !has(&["WHERE"]),
+        no_where: changes_all_rows(&tokens, &words),
     }
+}
+
+/// `Some(true)` if the statement starts a transaction, and `Some(false)` if it ends one.
+pub fn transaction_after(sql: &str, dialect: Dialect) -> Option<bool> {
+    let tokens = scan(sql, dialect);
+    let mut words = tokens.iter().filter_map(|(token, _)| match token {
+        Token::Word(word) => Some(word.as_str()),
+        _ => None,
+    });
+    let first = words.next()?;
+    let rest: Vec<_> = words.collect();
+    match first {
+        "BEGIN" => Some(true),
+        "START" if rest.first() == Some(&"TRANSACTION") => Some(true),
+        // `AND CHAIN` starts the next transaction, and `ROLLBACK TO` goes to a savepoint.
+        "COMMIT" | "END" | "ROLLBACK" | "ABORT" if rest.contains(&"CHAIN") => {
+            Some(!rest.contains(&"NO"))
+        }
+        "ROLLBACK" if rest.contains(&"TO") => None,
+        "COMMIT" | "END" | "ROLLBACK" | "ABORT" => Some(false),
+        _ => None,
+    }
+}
+
+/// Looks for an UPDATE or a DELETE that has no WHERE of its own. The WHERE of a subquery does not
+/// limit the rows.
+fn changes_all_rows(tokens: &[(Token, Range<usize>)], words: &[&str]) -> bool {
+    match words.first() {
+        Some(&("UPDATE" | "DELETE" | "WITH")) => {}
+        // EXPLAIN runs the statement only with ANALYZE.
+        Some(&"EXPLAIN") if words.contains(&"ANALYZE") => {}
+        _ => return false,
+    }
+    let mut depth = 0i32;
+    let mut previous = "";
+    // The depth of each UPDATE or DELETE that has no WHERE yet.
+    let mut open: Vec<i32> = Vec::new();
+    for (token, _) in tokens {
+        match token {
+            Token::Symbol('(') => depth += 1,
+            Token::Symbol(')') => {
+                if open.last() == Some(&depth) {
+                    return true;
+                }
+                depth -= 1;
+            }
+            Token::Word(word) => {
+                match word.as_str() {
+                    // `FOR UPDATE`, `ON DELETE`, `DO UPDATE`, and `KEY UPDATE` are clauses.
+                    "UPDATE" | "DELETE" if !matches!(previous, "FOR" | "ON" | "DO" | "KEY") => {
+                        open.push(depth);
+                    }
+                    "WHERE" if open.last() == Some(&depth) => _ = open.pop(),
+                    _ => {}
+                }
+                previous = word;
+            }
+            _ => {}
+        }
+    }
+    !open.is_empty()
 }
 
 #[cfg(test)]
@@ -278,6 +413,28 @@ mod tests {
     }
 
     #[test]
+    fn hidden_statements_are_visible() {
+        for sql in [
+            "SELECT 1 --\r; DELETE FROM victim",
+            "SELECT $😀$ ' $😀$; DELETE FROM victim; --'",
+            "SELECT 1 AS 😀$a$; DELETE FROM victim; -- $a$",
+        ] {
+            assert_eq!(parts(sql, Dialect::Postgres).len(), 2, "{sql}");
+        }
+    }
+
+    #[test]
+    fn follows_transactions() {
+        let after = |sql| transaction_after(sql, Dialect::Postgres);
+        assert_eq!(after("begin"), Some(true));
+        assert_eq!(after("start transaction read only"), Some(true));
+        assert_eq!(after("commit"), Some(false));
+        assert_eq!(after("rollback to savepoint a"), None);
+        assert_eq!(after("commit and chain"), Some(true));
+        assert_eq!(after("select 1"), None);
+    }
+
+    #[test]
     fn mysql_double_dash_needs_a_space() {
         assert_eq!(parts("select 1--1; select 2", Dialect::MySql).len(), 2);
         assert_eq!(parts("select 1--1; select 2", Dialect::Postgres).len(), 1);
@@ -295,6 +452,34 @@ mod tests {
             parts(&format!("{sql}; select 1"), Dialect::MySql),
             [sql, "select 1"]
         );
+    }
+
+    #[test]
+    fn mysql_scripts_can_change_the_delimiter() {
+        let body = "create procedure p()\nbegin\n  delete from a where b = '$$';\n  select 1;\nend";
+        let sql = format!("select 1;\nDELIMITER $$\n{body}$$\n-- note $$\ndelimiter ;\nselect 2;");
+        assert_eq!(parts(&sql, Dialect::MySql), ["select 1", body, "select 2"]);
+        assert_eq!(
+            parts("select 'x\ndelimiter $$\n'; select 2", Dialect::MySql).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn finds_an_open_comment_or_text() {
+        let open = |sql| ends_in_comment_or_text(sql, Dialect::MySql);
+        for sql in [
+            "select 1 -- a",
+            "/* a\n",
+            "# a",
+            "select 'a",
+            "select 'a--b' /* c",
+        ] {
+            assert!(open(sql), "{sql}");
+        }
+        for sql in ["", "select 'a--b', na", "-- a\nsel", "/* a */ sel"] {
+            assert!(!open(sql), "{sql}");
+        }
     }
 
     #[test]
@@ -353,6 +538,21 @@ mod tests {
         assert!(no_where("update a set b = 'where'"));
         assert!(no_where("update a set b = 1 -- where id = 1"));
         assert!(!no_where("update a set b = 1 where id = 1"));
+        assert!(no_where(
+            "update a set b = (select c from d where d.id = 1)"
+        ));
+        assert!(no_where(
+            "with x as (select 1 from b where c = 1) delete from a"
+        ));
+        assert!(no_where(
+            "with x as (delete from a returning *) select * from x where b = 1"
+        ));
+        assert!(!no_where(
+            "with x as (delete from a where b = 1 returning *) select * from x"
+        ));
+        assert!(no_where("explain analyze delete from a"));
+        assert!(!no_where("explain delete from a"));
+        assert!(!no_where("with x as (select 1) select * from a for update"));
         assert!(!no_where("select 1"));
     }
 }

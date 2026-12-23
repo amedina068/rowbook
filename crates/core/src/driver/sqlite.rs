@@ -6,9 +6,9 @@ use std::{
 use async_trait::async_trait;
 use rusqlite::{Connection, InterruptHandle, OpenFlags, types::ValueRef};
 
-use super::{Driver, check_affected};
+use super::{Driver, check_affected, group_foreign_keys};
 use crate::{
-    ColumnInfo, ConnectionConfig, DbObject, Dialect, ObjectKind, Result, ResultSet, SafeMode,
+    ColumnInfo, ConnectionConfig, DbObject, ForeignKey, ObjectKind, Result, ResultSet, SafeMode,
     TableRef, Value,
 };
 
@@ -105,10 +105,6 @@ fn run(connection: &Connection, sql: &str, max_rows: usize) -> Result<ResultSet>
 
 #[async_trait]
 impl Driver for Sqlite {
-    fn dialect(&self) -> Dialect {
-        Dialect::Sqlite
-    }
-
     async fn version(&self) -> Result<String> {
         Ok(format!("SQLite {}", rusqlite::version()))
     }
@@ -148,7 +144,7 @@ impl Driver for Sqlite {
                     data_type: row.get(1)?,
                     nullable: !row.get::<_, bool>(2)?,
                     default: row.get(3)?,
-                    primary_key: row.get::<_, i64>(4)? > 0,
+                    primary_key: row.get(4).ok().filter(|position| *position > 0),
                 })
             })?;
             Ok(columns.collect::<Result<_, _>>()?)
@@ -156,7 +152,29 @@ impl Driver for Sqlite {
         .await
     }
 
-    async fn query(&self, sql: &str, max_rows: usize) -> Result<ResultSet> {
+    async fn foreign_keys(&self, table: &TableRef) -> Result<Vec<ForeignKey>> {
+        let table = table.name.clone();
+        self.with(move |connection| {
+            // The key can name its table in another case, and it can omit the column.
+            let mut statement = connection.prepare(
+                "SELECT f.id, f.\"from\", COALESCE(m.name, f.\"table\"), COALESCE(f.\"to\", p.name)
+                FROM pragma_foreign_key_list(?1) f
+                JOIN sqlite_master m ON m.type = 'table' AND m.name = f.\"table\" COLLATE NOCASE
+                LEFT JOIN pragma_table_info(m.name) p ON f.\"to\" IS NULL AND p.pk = f.seq + 1
+                WHERE COALESCE(f.\"to\", p.name) IS NOT NULL
+                ORDER BY f.id, f.seq",
+            )?;
+            let rows = statement.query_map([table], |row| {
+                let id: i64 = row.get(0)?;
+                Ok((id.to_string(), row.get(1)?, None, row.get(2)?, row.get(3)?))
+            })?;
+            Ok(group_foreign_keys(rows.collect::<Result<Vec<_>, _>>()?))
+        })
+        .await
+    }
+
+    /// SQLite makes each row on request, so a stop at the limit needs no command.
+    async fn query(&self, sql: &str, max_rows: usize, _: bool) -> Result<ResultSet> {
         let sql = sql.to_string();
         self.with(move |connection| run(connection, &sql, max_rows))
             .await

@@ -1,6 +1,6 @@
 //! Builds the SELECT statement of the data grid.
 
-use crate::{ColumnInfo, Dialect, Error, Result, TableRef, sql};
+use crate::{ColumnInfo, Dialect, Error, Result, TableRef, Value, sql};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterOp {
@@ -66,6 +66,9 @@ pub enum Filter {
         op: FilterOp,
         value: String,
     },
+    /// The column contains exactly this value. The value keeps its type, so this also finds binary
+    /// values.
+    Value { column: String, value: Value },
     /// A condition that the user wrote. It goes into the WHERE clause without changes.
     Raw(String),
 }
@@ -79,6 +82,13 @@ impl Filter {
                     return Err(Error::InvalidFilter);
                 }
                 return Ok(format!("({text}\n)"));
+            }
+            Filter::Value { column, value } => {
+                let column = dialect.quote_ident(column);
+                return Ok(match value {
+                    Value::Null => format!("{column} IS NULL"),
+                    value => format!("{column} = {}", value.literal(dialect)?),
+                });
             }
             Filter::Column { column, op, value } => (dialect.quote_ident(column), *op, value),
         };
@@ -138,6 +148,9 @@ pub struct TableQuery {
     pub sort: Option<Sort>,
     pub limit: usize,
     pub offset: usize,
+    /// The last row before this page, with the values in the order of the columns. It replaces
+    /// `offset`. Use it only if `can_continue` is true.
+    pub after: Option<Vec<Value>>,
 }
 
 impl TableQuery {
@@ -148,6 +161,7 @@ impl TableQuery {
             sort: None,
             limit: 300,
             offset: 0,
+            after: None,
         }
     }
 
@@ -163,27 +177,107 @@ impl TableQuery {
         Ok(format!(" WHERE {}", conditions.join(" AND ")))
     }
 
-    /// The primary key is always the last sort key. Without it, pages can repeat or skip rows.
+    fn descending(&self) -> bool {
+        self.sort.as_ref().is_some_and(|sort| sort.descending)
+    }
+
+    /// The columns of ORDER BY, as indexes: the sort of the user, then the primary key. Without the
+    /// key, pages can repeat or skip rows. The order of the key is not always the order of the
+    /// columns, and only the order of the key can use its index.
+    fn order(&self, columns: &[ColumnInfo]) -> Vec<usize> {
+        let sorted =
+            |index: &usize| Some(&columns[*index].name) == self.sort.as_ref().map(|s| &s.column);
+        let mut key: Vec<_> = (0..columns.len())
+            .filter(|i| columns[*i].is_key())
+            .collect();
+        key.sort_by_key(|index| columns[*index].primary_key);
+        let first = (0..columns.len()).find(sorted);
+        key.retain(|index| Some(*index) != first);
+        first.into_iter().chain(key).collect()
+    }
+
+    /// `true` if a page can start after the values of the last row. Then the server reads only the
+    /// rows of the page, and other users cannot move them.
+    pub fn can_continue(&self, dialect: Dialect, columns: &[ColumnInfo]) -> bool {
+        let keys = columns.iter().filter(|column| column.is_key()).count();
+        keys > 0
+            && self.order(columns).into_iter().all(|index| {
+                let column = &columns[index];
+                let data_type = column.data_type.to_lowercase();
+                // SQLite says that this column can be NULL, but it is the id of the row.
+                let is_row_id = dialect == Dialect::Sqlite
+                    && keys == 1
+                    && column.is_key()
+                    && data_type == "integer";
+                // The text of these types is not exact, or it has another order.
+                let is_exact = !["float", "real", "double", "enum", "set"]
+                    .iter()
+                    .any(|name| data_type.contains(name));
+                is_row_id || (!column.nullable && is_exact)
+            })
+    }
+
+    fn after_clause(
+        &self,
+        dialect: Dialect,
+        columns: &[ColumnInfo],
+        row: &[Value],
+    ) -> Result<String> {
+        let operator = if self.descending() { "<" } else { ">" };
+        let mut parts = Vec::new();
+        for index in self.order(columns) {
+            let name = dialect.quote_ident(&columns[index].name);
+            parts.push((name, row[index].literal(dialect)?));
+        }
+        if dialect != Dialect::MySql {
+            let (names, values): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+            return Ok(format!(
+                "({}) {operator} ({})",
+                names.join(", "),
+                values.join(", ")
+            ));
+        }
+        // MySQL does not use an index for the short form.
+        let mut condition = String::new();
+        for (name, value) in parts.iter().rev() {
+            condition = if condition.is_empty() {
+                format!("{name} {operator} {value}")
+            } else {
+                format!(
+                    "{name} {operator}= {value} AND ({name} {operator} {value} OR ({condition}))"
+                )
+            };
+        }
+        Ok(format!("({condition})"))
+    }
+
     pub fn select(&self, dialect: Dialect, columns: &[ColumnInfo]) -> Result<String> {
-        let mut order = Vec::new();
-        if let Some(sort) = &self.sort {
-            let direction = if sort.descending { "DESC" } else { "ASC" };
-            order.push(format!("{} {direction}", dialect.quote_ident(&sort.column)));
-        }
-        for column in columns.iter().filter(|column| column.primary_key) {
-            if self
-                .sort
-                .as_ref()
-                .is_none_or(|sort| sort.column != column.name)
-            {
-                order.push(dialect.quote_ident(&column.name));
-            }
-        }
+        // One direction for all columns, so the server can read the index backward.
+        let direction = if self.descending() { " DESC" } else { "" };
+        let order: Vec<_> = self
+            .order(columns)
+            .into_iter()
+            .map(|index| format!("{}{direction}", dialect.quote_ident(&columns[index].name)))
+            .collect();
         let order = if order.is_empty() {
             String::new()
         } else {
             format!(" ORDER BY {}", order.join(", "))
         };
+        let mut conditions = self.where_clause(dialect)?;
+        let mut offset = self.offset;
+        if let Some(row) = &self.after {
+            let word = if conditions.is_empty() {
+                "WHERE"
+            } else {
+                "AND"
+            };
+            conditions.push_str(&format!(
+                " {word} {}",
+                self.after_clause(dialect, columns, row)?
+            ));
+            offset = 0;
+        }
         // An explicit column list keeps the result in the same order as `columns`.
         let list = if columns.is_empty() {
             "*".to_string()
@@ -195,11 +289,9 @@ impl TableQuery {
             names.join(", ")
         };
         Ok(format!(
-            "SELECT {list} FROM {}{}{order} LIMIT {} OFFSET {}",
+            "SELECT {list} FROM {}{conditions}{order} LIMIT {} OFFSET {offset}",
             self.table.quoted(dialect),
-            self.where_clause(dialect)?,
             self.limit,
-            self.offset
         ))
     }
 
@@ -216,11 +308,11 @@ impl TableQuery {
 mod tests {
     use super::*;
 
-    fn column(name: &str, primary_key: bool) -> ColumnInfo {
+    fn column(name: &str, primary_key: Option<u16>) -> ColumnInfo {
         ColumnInfo {
             name: name.into(),
             data_type: "text".into(),
-            nullable: true,
+            nullable: primary_key.is_none(),
             default: None,
             primary_key,
         }
@@ -242,11 +334,44 @@ mod tests {
             descending: true,
         });
         query.offset = 300;
-        let columns = [column("id", true), column("name", false)];
+        let columns = [column("id", Some(1)), column("name", None)];
         assert_eq!(
             query.select(Dialect::Postgres, &columns).unwrap(),
-            r#"SELECT "id", "name" FROM "public"."a""b" ORDER BY "name" DESC, "id" LIMIT 300 OFFSET 300"#
+            r#"SELECT "id", "name" FROM "public"."a""b" ORDER BY "name" DESC, "id" DESC LIMIT 300 OFFSET 300"#
         );
+    }
+
+    #[test]
+    fn a_page_can_start_after_a_row() {
+        let columns = [
+            column("a", Some(2)),
+            column("n", None),
+            column("b", Some(1)),
+        ];
+        let mut query = TableQuery::new(TableRef::new(None, "t"));
+        query.filters = vec![filter("n", FilterOp::Equal, "x")];
+        query.after = Some(vec![
+            Value::Text("1".into()),
+            Value::Null,
+            Value::Text("2".into()),
+        ]);
+        assert!(query.can_continue(Dialect::Postgres, &columns));
+        assert!(query.select(Dialect::Postgres, &columns).unwrap().ends_with(
+            r#"WHERE "n" = 'x' AND ("b", "a") > ('2', '1') ORDER BY "b", "a" LIMIT 300 OFFSET 0"#
+        ));
+        assert!(
+            query
+                .select(Dialect::MySql, &columns)
+                .unwrap()
+                .contains("AND (`b` >= '2' AND (`b` > '2' OR (`a` > '1'))) ORDER BY")
+        );
+        // NULL has no position in a comparison.
+        query.sort = Some(Sort {
+            column: "n".into(),
+            descending: false,
+        });
+        assert!(!query.can_continue(Dialect::Postgres, &columns));
+        assert!(!query.can_continue(Dialect::Postgres, &[column("n", None)]));
     }
 
     #[test]

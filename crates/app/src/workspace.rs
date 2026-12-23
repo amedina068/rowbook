@@ -5,6 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Range,
     rc::Rc,
+    time::Duration,
 };
 
 use gpui_kit::assets::IconName;
@@ -20,19 +21,22 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tablero_core::{DbObject, Error, QueryStore, SafeMode, SavedQuery, TableRef};
+use tablero_core::{DbObject, Error, LastItem, QueryStore, SafeMode, SavedQuery, TableRef};
 
 use crate::{
     actions::*,
     catalog::{Catalog, SharedCatalog},
-    dialogs,
-    palette::{Choice, object_icon, palette},
+    dialogs::{self, Unsaved},
+    palette::{Choice, Place, object_icon, palette},
     query_tab::{QueryTab, SqlChanged},
     runtime,
-    table_tab::TableTab,
-    ui::{BAR_HEIGHT, content_bar},
+    table_tab::{OpenRow, SAVING, TableTab},
+    ui::{BAR_HEIGHT, color_mark, content_bar},
     welcome::Session,
 };
+
+/// A pause of this length in the typing writes the query to the disk.
+const SAVE_DELAY: Duration = Duration::from_millis(400);
 
 pub struct Closed;
 
@@ -58,16 +62,19 @@ pub struct Workspace {
     rows: Rc<Vec<SidebarRow>>,
     search: Entity<InputState>,
     /// Each item keeps its state, so the user can go to another item and come back.
-    tables: HashMap<TableRef, (Entity<TableTab>, Subscription)>,
+    tables: HashMap<TableRef, (Entity<TableTab>, [Subscription; 2])>,
     editors: HashMap<String, (Entity<QueryTab>, Subscription)>,
     active: Option<Item>,
     previous: Option<Item>,
     load_error: Option<SharedString>,
     save_failed: bool,
+    /// The queries with text that is not on the disk yet.
+    unwritten: HashSet<String>,
+    write: Option<Task<()>>,
     loaded: bool,
     focus: FocusHandle,
     task: Option<Task<()>>,
-    _events: Subscription,
+    _events: Vec<Subscription>,
 }
 
 impl Workspace {
@@ -82,6 +89,15 @@ impl Workspace {
             InputEvent::Change => this.update_rows(cx),
             InputEvent::PressEnter { .. } => this.open_first(window, cx),
             _ => {}
+        });
+        let quit = cx.on_app_quit(|this, _| {
+            _ = this.write_queries();
+            async {}
+        });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.load_new_queries(cx);
+            }
         });
         window.set_window_title(&session.config.title());
         let (queries, problem) = store.load();
@@ -101,22 +117,48 @@ impl Workspace {
             previous: None,
             load_error: None,
             save_failed: false,
+            unwritten: HashSet::new(),
+            write: None,
             loaded: false,
             focus: cx.focus_handle(),
             task: None,
-            _events: events,
+            _events: vec![events, quit, activation],
         };
         workspace.focus.focus(window, cx);
-        workspace.load_objects(cx);
+        workspace.load_objects(window, cx);
         workspace
     }
 
-    fn load_objects(&mut self, cx: &mut Context<Self>) {
+    /// Opens the item from the last time. It shows a query, but it does not run the query.
+    fn open_last_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // An item that the user opened during the load has priority.
+        if self.active.is_some() {
+            return;
+        }
+        match self.store.last_item() {
+            Some(LastItem::Query(id)) => self.open_query(id, window, cx),
+            Some(LastItem::Table { schema, name }) => {
+                let object = {
+                    let catalog = self.catalog.borrow();
+                    let mut objects = catalog.objects.iter();
+                    let is_last = |o: &&DbObject| o.table.schema == schema && o.table.name == name;
+                    objects.find(is_last).cloned()
+                };
+                if let Some(object) = object {
+                    self.open_table(object, window, cx);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn load_objects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let driver = self.session.browse.clone();
         let work = runtime::run(async move { driver.objects().await });
-        self.task = Some(cx.spawn(async move |this, cx| {
+        self.task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
-            _ = this.update(cx, |this, cx| {
+            _ = this.update_in(cx, |this, window, cx| {
+                let is_first = !this.loaded;
                 this.loaded = true;
                 match result {
                     Ok(objects) => {
@@ -129,6 +171,9 @@ impl Workspace {
                     Err(error) => this.load_error = Some(error.to_string().into()),
                 }
                 this.update_rows(cx);
+                if is_first {
+                    this.open_last_item(window, cx);
+                }
             });
         }));
     }
@@ -174,6 +219,15 @@ impl Workspace {
 
     fn show(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
         if self.active.as_ref() != Some(&item) {
+            let last = match &item {
+                Item::Table(table) => LastItem::Table {
+                    schema: table.schema.clone(),
+                    name: table.name.clone(),
+                },
+                Item::Query(id) => LastItem::Query(id.clone()),
+            };
+            // Without this file, the user opens the item again. That is not an error.
+            _ = self.store.save_last_item(&last);
             self.previous = self.active.replace(item);
             self.forget_empty_queries(cx);
         }
@@ -202,10 +256,53 @@ impl Workspace {
             let (session, catalog) = (self.session.clone(), self.catalog.clone());
             let tab = cx.new(|cx| TableTab::new(session, catalog, object, window, cx));
             // The sidebar shows a mark for changes, so draw it again with the table.
-            let events = cx.observe(&tab, |_, _, cx| cx.notify());
-            self.tables.insert(table, (tab, events));
+            let changes = cx.observe(&tab, |_, _, cx| cx.notify());
+            let links = cx.subscribe_in(&tab, window, |this, _, event, window, cx| {
+                this.open_row(event, window, cx);
+            });
+            self.tables.insert(table, (tab, [changes, links]));
         }
         self.show(item, window, cx);
+    }
+
+    /// Opens another table with a filter for one row.
+    fn open_row(&mut self, row: &OpenRow, window: &mut Window, cx: &mut Context<Self>) {
+        let object = {
+            let catalog = self.catalog.borrow();
+            let is_same = |table: &TableRef| {
+                table.name == row.table.name
+                    && (table.schema == row.table.schema || row.table.schema.is_none())
+            };
+            let mut objects = catalog.objects.iter();
+            objects.find(|object| is_same(&object.table)).cloned()
+        };
+        let Some(object) = object else {
+            let message = format!("You cannot read the table {}.", row.table.name);
+            return window.push_notification(message, cx);
+        };
+        let table = object.table.clone();
+        let open = self.tables.get(&table);
+        if open.is_some_and(|(tab, _)| tab.read(cx).change_count(cx) > 0) {
+            let message = format!(
+                "The table {} has changes. Save or discard them first.",
+                table.name
+            );
+            return window.push_notification(message, cx);
+        }
+        self.open_table(object, window, cx);
+        if let Some((tab, _)) = self.tables.get(&table) {
+            let values = row.values.clone();
+            // The current table can be the target, and it is not free yet.
+            cx.defer_in(window, {
+                let tab = tab.clone();
+                move |_, window, cx| {
+                    tab.update(cx, |tab, cx| {
+                        tab.show_rows_with(values, window, cx);
+                        tab.focus(window, cx);
+                    });
+                }
+            });
+        }
     }
 
     fn open_query(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -240,15 +337,49 @@ impl Workspace {
         self.update_rows(cx);
     }
 
-    /// Each change goes to the disk, so there is no command to save a query.
+    /// The text goes to the disk after a short pause, so there is no command to save a query.
     fn save_query(&mut self, id: &str, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(query) = self.queries.iter_mut().find(|query| query.id == id) else {
             return;
         };
+        let old_title = query.title().to_string();
         query.sql = sql.to_string();
-        let result = self.store.save(query);
-        self.report(result, window, cx);
-        self.update_rows(cx);
+        let is_same = query.title() == old_title;
+        self.unwritten.insert(id.to_string());
+        self.write = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            _ = this.update_in(cx, |this, window, cx| {
+                let result = this.write_queries();
+                this.report(result, window, cx);
+            });
+        }));
+        // The list shows only the title.
+        if !is_same || !self.search.read(cx).value().is_empty() {
+            self.update_rows(cx);
+        }
+    }
+
+    /// An agent can add a query while the user works in a different program.
+    pub fn load_new_queries(&mut self, cx: &mut Context<Self>) {
+        let (saved, _) = self.store.load();
+        let is_new = |query: &SavedQuery| self.queries.iter().all(|known| known.id != query.id);
+        let new: Vec<_> = saved.into_iter().filter(is_new).collect();
+        if !new.is_empty() {
+            self.queries.splice(0..0, new);
+            self.update_rows(cx);
+        }
+    }
+
+    fn write_queries(&mut self) -> Result<(), Error> {
+        let ids = std::mem::take(&mut self.unwritten);
+        let mut result = Ok(());
+        for query in self.queries.iter().filter(|query| ids.contains(&query.id)) {
+            if let Err(error) = self.store.save(query) {
+                self.unwritten.insert(query.id.clone());
+                result = Err(error);
+            }
+        }
+        result
     }
 
     /// Shows a problem with the files one time, not for each key.
@@ -263,6 +394,8 @@ impl Workspace {
     }
 
     fn forget_empty_queries(&mut self, cx: &mut Context<Self>) {
+        // An empty query has no file, so remove the file before the query goes away.
+        _ = self.write_queries();
         let active = self.active.clone();
         let keep = |id: &str| active == Some(Item::Query(id.to_string()));
         self.queries
@@ -279,6 +412,7 @@ impl Workspace {
             return self.report(result, window, cx);
         }
         self.queries.retain(|query| query.id != id);
+        self.unwritten.remove(id);
         self.editors.remove(id);
         let deleted = Some(Item::Query(id.to_string()));
         if self.previous == deleted {
@@ -345,14 +479,40 @@ impl Workspace {
         tabs.map(|(tab, _)| tab.read(cx).change_count(cx)).sum()
     }
 
-    fn disconnect(&mut self, _: &SwitchConnection, window: &mut Window, cx: &mut Context<Self>) {
-        let count = self.change_count(cx);
-        if count == 0 {
-            return cx.emit(Closed);
+    /// Runs `then`, but asks first if the user loses work.
+    pub fn leave(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Window, &mut App) + 'static,
+    ) {
+        let result = self.write_queries();
+        self.report(result, window, cx);
+        if self
+            .tables
+            .values()
+            .any(|(tab, _)| tab.read(cx).is_saving())
+        {
+            return window.push_notification(SAVING, cx);
         }
+        let editors = self.editors.values();
+        let unsaved = Unsaved {
+            changes: self.change_count(cx),
+            transactions: editors
+                .filter(|(tab, _)| tab.read(cx).in_transaction())
+                .count(),
+        };
+        if unsaved.is_empty() {
+            return then(window, cx);
+        }
+        dialogs::confirm_discard(unsaved, window, cx, then);
+    }
+
+    fn disconnect(&mut self, _: &SwitchConnection, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity();
-        dialogs::confirm_discard(count, window, cx, move |_, cx| {
-            this.update(cx, |_, cx| cx.emit(Closed));
+        self.leave(window, cx, move |_, cx| {
+            // `leave` can call this function immediately. Then the view is not free yet.
+            cx.defer(move |cx| this.update(cx, |_, cx| cx.emit(Closed)));
         });
     }
 
@@ -364,6 +524,11 @@ impl Workspace {
         }
         let objects = Rc::new(self.catalog.borrow().objects.clone());
         let queries = Rc::new(self.queries.clone());
+        let place = match &self.active {
+            None => Place::Nothing,
+            Some(Item::Table(_)) => Place::Table,
+            Some(Item::Query(_)) => Place::Query,
+        };
         let state = cx.new(|cx| CommandState::new(window, cx));
         let this = cx.entity();
         let first = Rc::new(Cell::new(true));
@@ -382,7 +547,7 @@ impl Workspace {
                         });
                     }
                     let this = this.clone();
-                    let groups = palette(&objects, &queries, &state.read(cx).query(cx));
+                    let groups = palette(&objects, &queries, place, &state.read(cx).query(cx));
                     let items = groups.iter().map(|(label, choices)| {
                         let items = choices.iter().map(Choice::item);
                         CommandGroup::new().label(*label).items(items)
@@ -416,10 +581,12 @@ impl Workspace {
         match choice {
             Choice::Table(object) => self.open_table(object, window, cx),
             Choice::Query(query) => self.open_query(query.id, window, cx),
-            Choice::NewQuery => self.new_query(&NewQuery, window, cx),
-            Choice::Reload => self.load_objects(cx),
-            Choice::Switch => self.disconnect(&SwitchConnection, window, cx),
-            Choice::Theme => crate::theme::toggle(cx),
+            Choice::Reload => self.load_objects(window, cx),
+            Choice::Command(_, _, action) => {
+                // A command for the open item needs the focus in this item.
+                self.focus_active(window, cx);
+                window.defer(cx, move |window, cx| window.dispatch_action(action(), cx));
+            }
         }
     }
 
@@ -559,8 +726,8 @@ impl Workspace {
                 menu.label(version.clone())
                     .when(read_only, |menu| menu.label("Read-only"))
                     .item(
-                        PopupMenuItem::new("Reload tables").on_click(move |_, _, cx| {
-                            reload.update(cx, |this, cx| this.load_objects(cx));
+                        PopupMenuItem::new("Reload tables").on_click(move |_, window, cx| {
+                            reload.update(cx, |this, cx| this.load_objects(window, cx));
                         }),
                     )
                     .item(
@@ -642,7 +809,12 @@ impl Workspace {
                 .px_2()
                 .pb_2(),
             )
-            .child(h_flex().p_2().child(self.render_connection(cx)))
+            .child(
+                h_flex()
+                    .p_2()
+                    .children(color_mark(&self.session.config, cx).map(|mark| mark.ml_2()))
+                    .child(self.render_connection(cx)),
+            )
     }
 
     fn render_content(&self, cx: &Context<Self>) -> Div {
@@ -713,6 +885,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_query))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::disconnect))
+            .on_action(cx.listener(|this, _: &DeleteQuery, window, cx| {
+                if let Some(Item::Query(id)) = this.active.clone() {
+                    this.confirm_delete_query(id, window, cx);
+                }
+            }))
             .child(
                 h_resizable("workspace")
                     .child(

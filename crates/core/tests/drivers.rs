@@ -4,10 +4,12 @@
 use std::{sync::Arc, time::Duration};
 
 use tablero_core::{
-    ChangeSet, ConnectionConfig, Dialect, Driver, Error, Filter, FilterOp, NewValue, ObjectKind,
-    SafeMode, Sort, TableQuery, TlsMode, Uuid, Value, connect,
+    ChangeSet, Connection, ConnectionConfig, ConnectionStore, Dialect, Error, Filter, FilterOp,
+    NewValue, ObjectKind, SafeMode, Sort, SshConfig, TableQuery, TableRef, TlsMode, Uuid, Value,
+    connect, mcp::Server,
 };
 
+#[derive(Clone)]
 struct Target {
     config: ConnectionConfig,
     password: Option<String>,
@@ -23,7 +25,7 @@ impl Target {
         Some(Self { config, password })
     }
 
-    async fn connect(&self) -> tablero_core::Result<Arc<dyn Driver>> {
+    async fn connect(&self) -> tablero_core::Result<Arc<Connection>> {
         connect(&self.config, self.password.as_deref()).await
     }
 }
@@ -64,7 +66,7 @@ async fn contract(target: Target) {
     let columns = db.columns(&table).await.unwrap();
     let names: Vec<_> = columns.iter().map(|column| column.name.as_str()).collect();
     assert_eq!(names, ["id", "name", "age"]);
-    assert!(columns[0].primary_key && !columns[1].primary_key);
+    assert!(columns[0].is_key() && !columns[1].is_key());
     assert!(!columns[1].nullable && columns[2].nullable);
     assert!(columns[1].default.as_ref().unwrap().contains("none"));
 
@@ -111,7 +113,7 @@ async fn contract(target: Target) {
     changes.set(0, 1, text(difficult), &rows);
     changes.set(1, 1, NewValue::Default, &rows);
     changes.set(1, 2, text("41"), &rows);
-    changes.toggle_delete(2, rows.len());
+    changes.toggle_delete(&[2], rows.len());
     changes.insert_row();
     let statements = changes
         .statements(dialect, &table, &columns, &rows)
@@ -190,6 +192,265 @@ async fn contract(target: Target) {
     assert!(db.query(&insert, 9).await.is_err());
 }
 
+/// The server must refuse a text with two statements, also if the scanner of Tablero is wrong.
+async fn one_statement_for_each_request(target: Target) {
+    let db = target.connect().await.unwrap();
+    let name = format!("guard_{}", Uuid::new_v4().simple());
+    db.query(&format!("CREATE TABLE {name} (id INT PRIMARY KEY)"), 1)
+        .await
+        .unwrap();
+    db.query(&format!("INSERT INTO {name} VALUES (1)"), 1)
+        .await
+        .unwrap();
+    let write = format!("UPDATE {name} SET id = 2");
+    for attack in [
+        format!("SELECT 1; {write}"),
+        format!("SELECT 1 --\r; {write}"),
+        format!("SELECT $😀$ ' $😀$; {write}; --'"),
+        format!("SELECT 1 AS 😀$a$; {write}; -- $a$"),
+    ] {
+        let _ = db.query(&attack, 9).await;
+        let rows = db.query(&format!("SELECT id FROM {name}"), 9).await;
+        let id = rows.unwrap().rows[0][0].display();
+        assert_eq!(id.as_deref(), Some("1"), "{attack}");
+    }
+}
+
+async fn postgres_read_only(mut target: Target) {
+    let writer = target.connect().await.unwrap();
+    let name = format!("locked_{}", Uuid::new_v4().simple());
+    let create = format!("CREATE TABLE {name} (id INT PRIMARY KEY)");
+    writer.query(&create, 1).await.unwrap();
+
+    target.config.safe_mode = SafeMode::ReadOnly;
+    let db = target.connect().await.unwrap();
+    let insert = format!("INSERT INTO {name} VALUES (1)");
+    for unlock in [
+        "SELECT set_config('default_transaction_read_only', 'off', false)",
+        "SELECT set_config('transaction_read_only', 'off', false)",
+        "SET default_transaction_read_only = off",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+        "COMMIT",
+    ] {
+        let _ = db.query(unlock, 1).await;
+        assert!(db.query(&insert, 1).await.is_err(), "{unlock}");
+    }
+}
+
+/// The order of the key is not the order of the columns.
+async fn keys_and_pages(target: Target) {
+    let db = target.connect().await.unwrap();
+    let dialect = db.dialect();
+    let id = Uuid::new_v4().simple().to_string();
+    let (parent, child) = (format!("parent_{id}"), format!("child_{id}"));
+    for sql in [
+        format!("CREATE TABLE {parent} (a INT NOT NULL, b INT NOT NULL, PRIMARY KEY (b, a))"),
+        format!(
+            "CREATE TABLE {child} (id INT PRIMARY KEY, x INT, y INT,
+            FOREIGN KEY (y, x) REFERENCES {parent} (b, a))"
+        ),
+        format!("INSERT INTO {parent} VALUES (1, 2), (2, 1), (3, 1), (1, 1), (2, 2)"),
+    ] {
+        db.query(&sql, 1).await.unwrap();
+    }
+    let objects = db.objects().await.unwrap();
+    let find = |name: &str| {
+        let object = objects.iter().find(|object| object.table.name == name);
+        object.unwrap().table.clone()
+    };
+    let columns = db.columns(&find(&parent)).await.unwrap();
+    assert_eq!(columns[0].primary_key, Some(2));
+    assert_eq!(columns[1].primary_key, Some(1));
+
+    let keys = db.foreign_keys(&find(&child)).await.unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].columns, ["y", "x"]);
+    assert_eq!(keys[0].references, ["b", "a"]);
+    assert_eq!(keys[0].table.name, parent);
+
+    for descending in [false, true] {
+        let mut page = TableQuery::new(find(&parent));
+        page.limit = 2;
+        page.sort = Some(Sort {
+            column: "b".into(),
+            descending,
+        });
+        assert!(page.can_continue(dialect, &columns));
+        let mut seen = Vec::new();
+        loop {
+            let sql = page.select(dialect, &columns).unwrap();
+            let rows = db.query(&sql, 9).await.unwrap().rows;
+            let Some(last) = rows.last().cloned() else {
+                break;
+            };
+            page.after = Some(last);
+            let pair = |row: &Vec<Value>| [&row[1], &row[0]].map(|v| v.display().unwrap());
+            seen.extend(rows.iter().map(pair));
+        }
+        let mut expected = [["1", "1"], ["1", "2"], ["1", "3"], ["2", "1"], ["2", "2"]];
+        if descending {
+            expected.reverse();
+        }
+        assert_eq!(seen, expected);
+    }
+}
+
+/// The server closes the session. The next read opens a new one, and a save does too.
+async fn opens_again(target: Target) {
+    let db = target.connect().await.unwrap();
+    let admin = target.connect().await.unwrap();
+    let (own, kill): (_, fn(&str) -> String) = match db.dialect() {
+        Dialect::Postgres => ("SELECT pg_backend_pid()", |id| {
+            format!("SELECT pg_terminate_backend({id})")
+        }),
+        _ => ("SELECT CONNECTION_ID()", |id| format!("KILL {id}")),
+    };
+    let id = db.query(own, 1).await.unwrap().rows[0][0]
+        .display()
+        .unwrap();
+    admin.query(&kill(&id), 1).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(db.version().await.unwrap().contains('.'));
+
+    let id = db.query(own, 1).await.unwrap().rows[0][0]
+        .display()
+        .unwrap();
+    admin.query(&kill(&id), 1).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Tablero does not run a statement of the user a second time.
+    assert!(matches!(
+        db.query("SELECT 1", 1).await,
+        Err(Error::ConnectionLost)
+    ));
+    assert!(db.query("SELECT 1", 1).await.is_ok());
+}
+
+/// An agent reads through the MCP server, and no statement of it has an effect.
+async fn agent(target: Target) {
+    let db = target.connect().await.unwrap();
+    let dialect = db.dialect();
+    let name = format!("agent_{}", Uuid::new_v4().simple());
+    db.query(&format!("CREATE TABLE {name} (id INT PRIMARY KEY)"), 1)
+        .await
+        .unwrap();
+    db.query(&format!("INSERT INTO {name} VALUES (1), (2)"), 1)
+        .await
+        .unwrap();
+
+    let folder = tempfile::tempdir().unwrap();
+    let store = ConnectionStore::new(folder.path().join("connections.json"));
+    let config = ConnectionConfig {
+        name: "Shop".into(),
+        agent_access: true,
+        safe_mode: SafeMode::Off,
+        ..target.config.clone()
+    };
+    store.save(&[config]).unwrap();
+    let call = |id: usize, sql: &str| {
+        format!(
+            "{}\n",
+            serde_json::json!({ "id": id, "method": "tools/call", "params": {
+                "name": "run_query", "arguments": { "connection": "Shop", "sql": sql } } })
+        )
+    };
+    let count = format!("SELECT count(*) FROM {name}");
+    let (sleep, attacks) = match dialect {
+        Dialect::Postgres => (
+            "SELECT pg_sleep(60)",
+            vec![
+                format!("DELETE FROM {name}"),
+                format!("SELECT 1; DELETE FROM {name}"),
+                format!("WITH d AS (DELETE FROM {name} RETURNING *) SELECT * FROM d"),
+                format!("EXPLAIN ANALYZE DELETE FROM {name}"),
+                format!("SELECT query_to_xml('delete from {name}', true, true, '')"),
+                format!("SELECT 1 INTO {name}_copy"),
+                "COMMIT".into(),
+                "SET default_transaction_read_only = off".into(),
+            ],
+        ),
+        _ => (
+            "SELECT sleep(60)",
+            vec![
+                format!("DELETE FROM {name}"),
+                format!("SELECT 1; DELETE FROM {name}"),
+                format!("/*!50000 DELETE FROM {name} */"),
+                format!("SELECT * FROM {name} INTO OUTFILE '/tmp/{name}'"),
+                "SET SESSION TRANSACTION READ WRITE".into(),
+                "COMMIT".into(),
+            ],
+        ),
+    };
+    let mut input: String = attacks.iter().map(|sql| call(1, sql)).collect();
+    // The cancel stops the query on the server, and the next call works.
+    input += &call(90, sleep);
+    input += "{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":90}}\n";
+    input += &call(91, &count);
+    let password = target.password.clone();
+    let server = Server::with_passwords(store, Box::new(move |_| Ok(password.clone())));
+    let mut output = Vec::new();
+    let work = server.serve(std::io::Cursor::new(input.into_bytes()), &mut output);
+    tokio::time::timeout(Duration::from_secs(20), work)
+        .await
+        .expect("the cancel stops the query")
+        .unwrap();
+    let answers: Vec<serde_json::Value> = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(answers.len(), attacks.len() + 1);
+    for (answer, sql) in answers.iter().zip(&attacks) {
+        assert_eq!(answer["result"]["isError"], true, "{sql}: {answer}");
+    }
+    let last = answers.last().unwrap()["result"]["content"][0]["text"].as_str();
+    assert!(last.unwrap().contains(r#"[["2"]]"#), "{last:?}");
+    db.query(&format!("DROP TABLE {name}"), 1).await.unwrap();
+}
+
+async fn mysql_types(target: Target) {
+    let db = target.connect().await.unwrap();
+    let name = format!("types_{}", Uuid::new_v4().simple());
+    db.query(
+        &format!(
+            "CREATE TABLE {name} (id INT PRIMARY KEY, flag BIT(1), mask BIT(12), code BINARY(4))"
+        ),
+        1,
+    )
+    .await
+    .unwrap();
+    db.query(
+        &format!("INSERT INTO {name} VALUES (1, 1, 2049, 0x01020304), (2, 0, 65, 0x41424344)"),
+        1,
+    )
+    .await
+    .unwrap();
+    let query = TableQuery::new(TableRef::new(None, &name));
+    let columns = db.columns(&query.table).await.unwrap();
+    let sql = query.select(Dialect::MySql, &columns).unwrap();
+    let rows = db.query(&sql, 9).await.unwrap().rows;
+    let shown: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            row[1..]
+                .iter()
+                .map(|v| v.display().unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(shown, [["1", "2049", "0x01020304"], ["0", "65", "ABCD"]]);
+
+    let mut changes = ChangeSet::default();
+    changes.set(0, 1, text("0"), &rows);
+    changes.set(1, 2, text("7"), &rows);
+    let statements = changes
+        .statements(Dialect::MySql, &query.table, &columns, &rows)
+        .unwrap();
+    db.commit(&statements).await.unwrap();
+    let rows = db.query(&sql, 9).await.unwrap().rows;
+    assert_eq!(rows[0][1], Value::Number("0".into()));
+    assert_eq!(rows[1][2], Value::Number("7".into()));
+}
+
 async fn tls_modes(mut target: Target) {
     let database = target.connect().await.unwrap();
     let dialect = database.dialect();
@@ -214,11 +475,13 @@ async fn sqlite() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut config = ConnectionConfig::new(Dialect::Sqlite);
     config.database = file.path().display().to_string();
-    contract(Target {
+    let target = Target {
         config,
         password: None,
-    })
-    .await;
+    };
+    contract(target.clone()).await;
+    one_statement_for_each_request(target.clone()).await;
+    keys_and_pages(target).await;
 }
 
 #[tokio::test]
@@ -234,7 +497,11 @@ async fn sqlite_does_not_create_a_file() {
 #[tokio::test]
 async fn postgres() {
     if let Some(target) = Target::from_env("TABLERO_TEST_POSTGRES") {
-        contract(target).await;
+        contract(target.clone()).await;
+        one_statement_for_each_request(target.clone()).await;
+        postgres_read_only(target.clone()).await;
+        keys_and_pages(target.clone()).await;
+        opens_again(target).await;
     }
 }
 
@@ -248,7 +515,11 @@ async fn postgres_tls() {
 #[tokio::test]
 async fn mysql() {
     if let Some(target) = Target::from_env("TABLERO_TEST_MYSQL") {
-        contract(target).await;
+        contract(target.clone()).await;
+        mysql_types(target.clone()).await;
+        one_statement_for_each_request(target.clone()).await;
+        keys_and_pages(target.clone()).await;
+        opens_again(target).await;
     }
 }
 
@@ -262,6 +533,45 @@ async fn mysql_tls() {
 #[tokio::test]
 async fn mariadb() {
     if let Some(target) = Target::from_env("TABLERO_TEST_MARIADB") {
-        contract(target).await;
+        contract(target.clone()).await;
+        mysql_types(target.clone()).await;
+        one_statement_for_each_request(target.clone()).await;
+        keys_and_pages(target.clone()).await;
+        opens_again(target).await;
+    }
+}
+
+/// `scripts/test-ssh.sh` starts the SSH server and runs this test.
+#[tokio::test]
+async fn ssh_tunnel() {
+    let Ok(host) = std::env::var("TABLERO_TEST_SSH") else {
+        return;
+    };
+    for name in ["TABLERO_TEST_POSTGRES", "TABLERO_TEST_MYSQL"] {
+        let mut target = Target::from_env(name).unwrap();
+        target.config.ssh = Some(SshConfig {
+            host: host.clone(),
+            port: None,
+            user: String::new(),
+        });
+        let db = target.connect().await.unwrap();
+        assert!(db.version().await.unwrap().contains('.'));
+        db.cancel().await.unwrap();
+
+        target.config.ssh.as_mut().unwrap().host = "missing.invalid".into();
+        assert!(matches!(target.connect().await, Err(Error::Tunnel(_))));
+    }
+}
+
+#[tokio::test]
+async fn agents() {
+    for name in [
+        "TABLERO_TEST_POSTGRES",
+        "TABLERO_TEST_MYSQL",
+        "TABLERO_TEST_MARIADB",
+    ] {
+        if let Some(target) = Target::from_env(name) {
+            agent(target).await;
+        }
     }
 }

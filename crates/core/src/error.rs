@@ -8,6 +8,16 @@ pub enum Error {
         "The server did not answer in {0} seconds. Make sure that the host and the port are correct."
     )]
     Timeout(u64),
+    #[error("The connection to the server was lost. Try again to open a new one.")]
+    ConnectionLost,
+    #[error(
+        "The connection was lost during the save, so the result is not known. Refresh the table before you save again."
+    )]
+    UnknownCommit,
+    #[error(
+        "{0}\nThis table does not support transactions, so a part of the changes can be in the database. Refresh the table."
+    )]
+    PartialCommit(String),
     #[error("The SSH tunnel failed. {0}")]
     Tunnel(String),
     #[error("The connection URL is not valid. {0}")]
@@ -37,6 +47,15 @@ pub enum Error {
 
 impl From<tokio_postgres::Error> for Error {
     fn from(error: tokio_postgres::Error) -> Self {
+        let source = std::error::Error::source(&error);
+        let is_io = source.is_some_and(|source| source.is::<std::io::Error>());
+        // The server sends these codes before it closes the session.
+        let is_shutdown = error
+            .code()
+            .is_some_and(|code| matches!(code.code(), "57P01" | "57P02" | "57P05"));
+        if error.is_closed() || is_io || is_shutdown {
+            return Error::ConnectionLost;
+        }
         // The Display text of the driver is only "db error". The useful text is in the source.
         if let Some(db) = error.as_db_error() {
             let mut text = db.message().to_string();
@@ -59,10 +78,14 @@ impl From<tokio_postgres::Error> for Error {
 
 impl From<mysql_async::Error> for Error {
     fn from(error: mysql_async::Error) -> Self {
-        Error::Database(match error {
-            mysql_async::Error::Server(server) => server.message,
-            other => other.to_string(),
-        })
+        match error {
+            mysql_async::Error::Server(server) => Error::Database(server.message),
+            mysql_async::Error::Io(_)
+            | mysql_async::Error::Driver(mysql_async::DriverError::ConnectionClosed) => {
+                Error::ConnectionLost
+            }
+            other => Error::Database(other.to_string()),
+        }
     }
 }
 

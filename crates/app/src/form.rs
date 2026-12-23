@@ -4,6 +4,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
+    WindowExt as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -13,13 +14,20 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tablero_core::{ConnectionConfig, Dialect, SafeMode, SshConfig, TlsMode};
+use tablero_core::{ConnectionColor, ConnectionConfig, Dialect, SafeMode, SshConfig, TlsMode};
 
 pub enum FormEvent {
     Cancel,
     /// The password is `None` if the user did not change it.
     Save(ConnectionConfig, Option<String>),
     Connect(ConnectionConfig, Option<String>),
+}
+
+/// Adds Tablero to Claude Code. The other agents use the same program and the same argument.
+fn setup_command() -> String {
+    let program = std::env::current_exe().unwrap_or_else(|_| "tablero".into());
+    let program = program.display().to_string().replace('\'', "'\\''");
+    format!("claude mcp add --scope user tablero -- '{program}' mcp")
 }
 
 pub struct ConnectionForm {
@@ -38,6 +46,8 @@ pub struct ConnectionForm {
     ssh_user: Entity<InputState>,
     show_more: bool,
     use_ssh: bool,
+    /// The servers from `~/.ssh/config`.
+    ssh_hosts: Vec<String>,
     error: Option<SharedString>,
     connecting: bool,
     _events: Vec<Subscription>,
@@ -96,6 +106,7 @@ impl ConnectionForm {
         let mut form = Self {
             show_more: !is_new,
             use_ssh: config.ssh.is_some(),
+            ssh_hosts: tablero_core::config::ssh_hosts(),
             config: config.clone(),
             is_new,
             url,
@@ -151,8 +162,12 @@ impl ConnectionForm {
                 let config = ConnectionConfig {
                     id: self.config.id,
                     safe_mode: self.config.safe_mode,
+                    color: self.config.color,
+                    agent_access: self.config.agent_access,
                     ..config
                 };
+                self.use_ssh = config.ssh.is_some();
+                self.show_more |= self.use_ssh;
                 self.fill(&config, window, cx);
                 self.config = config;
                 self.password.update(cx, |input, cx| {
@@ -357,10 +372,87 @@ impl ConnectionForm {
             |form, mode| form.config.tls = mode,
             cx,
         );
+        let colors: &'static [Option<ConnectionColor>] = &[
+            None,
+            Some(ConnectionColor::Red),
+            Some(ConnectionColor::Orange),
+            Some(ConnectionColor::Green),
+            Some(ConnectionColor::Blue),
+            Some(ConnectionColor::Purple),
+        ];
+        let color = Self::choice(
+            "color",
+            colors,
+            self.config.color,
+            |color| color.map_or("None", ConnectionColor::label),
+            |form, color| form.config.color = color,
+            cx,
+        );
+        let agent = Switch::new("agent-access")
+            .small()
+            .label("Let an AI agent read this database (MCP)")
+            .checked(self.config.agent_access)
+            .on_change(cx.listener(|this, value, _, cx| {
+                this.config.agent_access = *value;
+                cx.notify();
+            }));
+        let setup = h_flex()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "The agent only reads. It can suggest a query, and you decide if it runs. \
+                         Your agent sends the rows that it reads to its own service.",
+                    ),
+            )
+            .child(
+                Button::new("copy-setup")
+                    .outline()
+                    .xsmall()
+                    .icon(IconName::Copy)
+                    .label("Copy setup command")
+                    .on_click(|_, window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(setup_command()));
+                        window.push_notification("Paste the command in a terminal.", cx);
+                    }),
+            );
+        let form = cx.entity();
+        let hosts = self.ssh_hosts.clone();
+        let choose_host = Button::new("ssh-hosts")
+            .outline()
+            .icon(IconName::ChevronDown)
+            .accessibility_label("Choose a server from ~/.ssh/config")
+            .dropdown_menu(move |menu, _, _| {
+                hosts
+                    .iter()
+                    .fold(menu.scrollable(true).max_h(px(320.)), |menu, host| {
+                        let (form, host) = (form.clone(), host.clone());
+                        let item = PopupMenuItem::new(host.clone());
+                        menu.item(item.on_click(move |_, window, cx| {
+                            form.update(cx, |form, cx| {
+                                form.ssh_host.update(cx, |input, cx| {
+                                    input.set_value(host.clone(), window, cx);
+                                });
+                            });
+                        }))
+                    })
+            });
+        let ssh_host = h_flex()
+            .gap_2()
+            .child(Input::new(&self.ssh_host))
+            .when(!self.ssh_hosts.is_empty(), |this| this.child(choose_host));
         let ssh_user = Self::field("SSH user", Input::new(&self.ssh_user), cx);
         v_flex()
             .gap_3()
-            .child(Self::field("Name", Input::new(&self.name), cx))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(Self::field("Name", Input::new(&self.name), cx))
+                    .child(Self::field("Color", color, cx).flex_none().w_32()),
+            )
             .child(
                 h_flex()
                     .gap_3()
@@ -385,10 +477,20 @@ impl ConnectionForm {
                 this.child(
                     h_flex()
                         .gap_3()
-                        .child(Self::field("SSH host", Input::new(&self.ssh_host), cx))
+                        .child(Self::field("SSH host", ssh_host, cx))
                         .child(ssh_user.flex_none().w_32()),
                 )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            "Host and Port above are the address of the database from that server.",
+                        ),
+                )
             })
+            .child(agent)
+            .when(self.config.agent_access, |this| this.child(setup))
     }
 
     fn file_field(&self, cx: &mut Context<Self>) -> Div {

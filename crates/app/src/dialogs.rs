@@ -2,20 +2,38 @@
 
 use std::{cell::Cell, rc::Rc};
 
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _, button::ButtonVariant, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, WindowExt as _, button::ButtonVariant, h_flex, v_flex,
+};
 use gpui_kit::*;
+use tablero_core::ConnectionConfig;
+
+use crate::ui::color_mark;
+
+/// The SQL that the user reads before it runs.
+pub struct Review {
+    pub title: String,
+    pub connection: ConnectionConfig,
+    pub warning: Option<SharedString>,
+    pub statements: String,
+    pub button: &'static str,
+}
 
 /// Shows SQL and asks before it runs.
 pub fn confirm_sql(
-    title: impl Into<SharedString>,
-    warning: Option<SharedString>,
-    sql: impl Into<SharedString>,
-    button: impl Into<SharedString>,
+    review: Review,
     window: &mut Window,
     cx: &mut App,
     run: impl FnOnce(&mut Window, &mut App) + 'static,
 ) {
-    let (title, sql, button) = (title.into(), sql.into(), button.into());
+    let Review {
+        title,
+        connection,
+        warning,
+        statements,
+        button,
+    } = review;
+    let (title, sql) = (SharedString::from(title), SharedString::from(statements));
     let run = Rc::new(Cell::new(Some(run)));
     window.open_alert_dialog(cx, move |alert, _, cx| {
         let run = run.clone();
@@ -24,6 +42,18 @@ pub fn confirm_sql(
             .w_full()
             .pt_1()
             .gap_3()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .children(color_mark(&connection, cx))
+                    .child(format!(
+                        "{} · {}",
+                        connection.title(),
+                        connection.subtitle()
+                    )),
+            )
             .children(
                 warning
                     .clone()
@@ -48,7 +78,7 @@ pub fn confirm_sql(
             .title(title.clone())
             .description(body)
             .show_cancel(true)
-            .ok_text(button.clone())
+            .ok_text(button)
             .ok_variant(if warning.is_some() {
                 ButtonVariant::Danger
             } else {
@@ -63,22 +93,56 @@ pub fn confirm_sql(
     });
 }
 
+/// The work that the user loses.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Unsaved {
+    pub changes: usize,
+    pub transactions: usize,
+}
+
+impl Unsaved {
+    pub fn is_empty(self) -> bool {
+        self.changes == 0 && self.transactions == 0
+    }
+
+    fn question(self) -> (String, &'static str, &'static str) {
+        if self.changes == 0 {
+            return (
+                "Roll back the open transaction?".into(),
+                "You started a transaction and did not commit it. The database removes its changes.",
+                "Roll back",
+            );
+        }
+        let text = if self.transactions == 0 {
+            "The changes are not in the database yet."
+        } else {
+            "The changes are not in the database yet. An open transaction will also roll back."
+        };
+        (
+            format!("Discard {}?", changes(self.changes)),
+            text,
+            "Discard",
+        )
+    }
+}
+
 /// Asks before the user loses changes.
 pub fn confirm_discard(
-    count: usize,
+    unsaved: Unsaved,
     window: &mut Window,
     cx: &mut App,
     discard: impl FnOnce(&mut Window, &mut App) + 'static,
 ) {
     let discard = Rc::new(Cell::new(Some(discard)));
+    let (title, text, button) = unsaved.question();
     window.open_alert_dialog(cx, move |alert, _, _| {
         let discard = discard.clone();
         alert
-            .title(format!("Discard {}?", changes(count)))
-            .description("The changes are not in the database yet.")
+            .title(title.clone())
+            .description(text)
             .show_cancel(true)
             .cancel_text("Keep editing")
-            .ok_text("Discard")
+            .ok_text(button)
             .ok_variant(ButtonVariant::Danger)
             .on_ok(move |_, window, cx| {
                 if let Some(discard) = discard.take() {

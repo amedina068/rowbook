@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{Error, Result, config::write_private};
@@ -57,7 +58,32 @@ fn file_error(path: &Path, source: std::io::Error) -> Error {
     }
 }
 
+/// The item that was open when the user left the connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LastItem {
+    Table {
+        schema: Option<String>,
+        name: String,
+    },
+    Query(String),
+}
+
+const LAST_ITEM: &str = "last.json";
+
 impl QueryStore {
+    /// `None` also if the file is not readable, because the user can open the item again.
+    pub fn last_item(&self) -> Option<LastItem> {
+        let text = std::fs::read_to_string(self.folder.join(LAST_ITEM)).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub fn save_last_item(&self, item: &LastItem) -> Result<()> {
+        let path = self.folder.join(LAST_ITEM);
+        let text = serde_json::to_string(item).expect("the item is valid JSON");
+        write_private(&path, &text).map_err(|error| file_error(&path, error))
+    }
+
     pub(crate) fn new(folder: PathBuf) -> Self {
         Self { folder }
     }
@@ -131,6 +157,7 @@ impl QueryStore {
         for id in self.ids()? {
             self.remove(&id)?;
         }
+        _ = std::fs::remove_file(self.folder.join(LAST_ITEM));
         // This fails if the folder does not exist, or if it contains other files. Both are correct.
         _ = std::fs::remove_dir(&self.folder);
         Ok(())

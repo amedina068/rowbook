@@ -92,6 +92,37 @@ pub struct SshConfig {
     pub port: Option<u16>,
 }
 
+/// A mark that helps the user to recognize a connection, for example red for production.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConnectionColor {
+    Red,
+    Orange,
+    Green,
+    Blue,
+    Purple,
+}
+
+impl ConnectionColor {
+    pub const ALL: [ConnectionColor; 5] = [
+        ConnectionColor::Red,
+        ConnectionColor::Orange,
+        ConnectionColor::Green,
+        ConnectionColor::Blue,
+        ConnectionColor::Purple,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ConnectionColor::Red => "Red",
+            ConnectionColor::Orange => "Orange",
+            ConnectionColor::Green => "Green",
+            ConnectionColor::Blue => "Blue",
+            ConnectionColor::Purple => "Purple",
+        }
+    }
+}
+
 /// A saved connection. The password is not here. See `secrets`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionConfig {
@@ -113,6 +144,11 @@ pub struct ConnectionConfig {
     pub safe_mode: SafeMode,
     #[serde(default)]
     pub ssh: Option<SshConfig>,
+    #[serde(default)]
+    pub color: Option<ConnectionColor>,
+    /// An agent can read this database through `tablero mcp`.
+    #[serde(default)]
+    pub agent_access: bool,
 }
 
 impl ConnectionConfig {
@@ -129,11 +165,38 @@ impl ConnectionConfig {
             tls: TlsMode::default(),
             safe_mode: SafeMode::default(),
             ssh: None,
+            color: None,
+            agent_access: false,
         }
     }
 
     /// Reads a connection URL. Returns the password apart from the configuration.
+    ///
+    /// `postgres+ssh://deploy@server/user:password@host/database` also contains the SSH server.
+    /// The host after the slash is the host that the SSH server sees.
     pub fn from_url(text: &str) -> Result<(Self, Option<String>)> {
+        if let Some((scheme, rest)) = text.trim().split_once("+ssh://") {
+            let missing = || Error::Url("Add the database after the SSH server.".into());
+            let (server, database) = rest.split_once('/').ok_or_else(missing)?;
+            let server = Url::parse(&format!("ssh://{server}"))
+                .map_err(|error| Error::Url(error.to_string()))?;
+            if server.password().is_some() {
+                return Err(Error::Url(
+                    "Tablero signs in to SSH with a key. Remove the SSH password from the URL."
+                        .into(),
+                ));
+            }
+            let (mut config, password) = Self::from_url(&format!("{scheme}://{database}"))?;
+            if config.dialect == Dialect::Sqlite {
+                return Err(Error::Url("SQLite does not use SSH.".into()));
+            }
+            config.ssh = Some(SshConfig {
+                host: server.host_str().ok_or_else(missing)?.into(),
+                user: server.username().into(),
+                port: server.port(),
+            });
+            return Ok((config, password));
+        }
         let url = Url::parse(text.trim()).map_err(|error| Error::Url(error.to_string()))?;
         let dialect = match url.scheme() {
             "postgres" | "postgresql" => Dialect::Postgres,
@@ -154,11 +217,10 @@ impl ConnectionConfig {
             config.database = decode(url.path().trim_start_matches('/'));
         }
         for (key, value) in url.query_pairs() {
-            match (key.as_ref(), value.as_ref()) {
+            match (key.to_lowercase().as_str(), value.as_ref()) {
                 ("name", name) => config.name = name.into(),
-                ("sslmode", "disable") => config.tls = TlsMode::Disabled,
-                ("sslmode", "require") => config.tls = TlsMode::Required,
-                ("sslmode", "verify-ca" | "verify-full") => config.tls = TlsMode::VerifyFull,
+                // PostgreSQL uses `sslmode`, and MySQL uses `ssl-mode`.
+                ("sslmode" | "ssl-mode", mode) => config.tls = tls_mode(mode)?,
                 _ => {}
             }
         }
@@ -196,6 +258,50 @@ impl ConnectionConfig {
         }
         text
     }
+}
+
+/// The names of the servers in `~/.ssh/config`. A pattern such as `*.example.com` is not a name.
+pub fn ssh_hosts() -> Vec<String> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let text = std::fs::read_to_string(home.join(".ssh/config")).unwrap_or_default();
+    read_ssh_hosts(&text)
+}
+
+fn read_ssh_hosts(text: &str) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for line in text.lines() {
+        // Both `Host web` and `Host=web` are correct.
+        let mut words = line.split(|c: char| c.is_whitespace() || c == '=');
+        let mut words = words.by_ref().filter(|word| !word.is_empty());
+        if !words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("host"))
+        {
+            continue;
+        }
+        for host in words {
+            let is_name = !host.contains(['*', '?', '!', '"', '#']);
+            if is_name && !hosts.iter().any(|known| known == host) {
+                hosts.push(host.into());
+            }
+        }
+    }
+    hosts
+}
+
+/// An unknown value is an error. Without it, the connection could be less safe than the URL says.
+fn tls_mode(text: &str) -> Result<TlsMode> {
+    Ok(match text.to_lowercase().replace('_', "-").as_str() {
+        "disable" | "disabled" => TlsMode::Disabled,
+        "allow" | "prefer" | "preferred" => TlsMode::Preferred,
+        "require" | "required" => TlsMode::Required,
+        "verify-ca" | "verify-full" | "verify-identity" => TlsMode::VerifyFull,
+        _ => {
+            return Err(Error::Url(format!(
+                "Tablero does not know the TLS mode “{text}”."
+            )));
+        }
+    })
 }
 
 /// The file that contains the saved connections.
@@ -275,6 +381,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reads_the_names_of_the_ssh_servers() {
+        let text =
+            "Host web db\n  HostName 10.0.0.1\nhost=jump\n# Host no\nHost *.corp !x\nHost web";
+        assert_eq!(read_ssh_hosts(text), ["web", "db", "jump"]);
+    }
+
+    #[test]
     fn reads_urls() {
         let (config, password) = ConnectionConfig::from_url(
             "postgresql://ana:p%40ss@db.example.com:6543/shop?sslmode=verify-full&name=Shop",
@@ -301,6 +414,35 @@ mod tests {
             (config.database.as_str(), config.title()),
             ("/tmp/a b.db", "a b.db".into())
         );
+
+        for (query, expected) in [
+            ("sslmode=require", TlsMode::Required),
+            ("ssl-mode=REQUIRED", TlsMode::Required),
+            ("ssl-mode=VERIFY_IDENTITY", TlsMode::VerifyFull),
+            ("SslMode=verify-ca", TlsMode::VerifyFull),
+            ("sslmode=prefer", TlsMode::Preferred),
+        ] {
+            let url = format!("mysql://root@db.example.com/a?{query}");
+            assert_eq!(ConnectionConfig::from_url(&url).unwrap().0.tls, expected);
+        }
+        assert!(ConnectionConfig::from_url("mysql://a/b?ssl-mode=stricter").is_err());
+
+        let (config, password) = ConnectionConfig::from_url(
+            "postgres+ssh://deploy@web.example.com:2222/ana:secret@10.0.0.5/shop?sslmode=require",
+        )
+        .unwrap();
+        let ssh = config.ssh.unwrap();
+        assert_eq!(
+            (ssh.host.as_str(), ssh.user.as_str(), ssh.port),
+            ("web.example.com", "deploy", Some(2222))
+        );
+        assert_eq!(
+            (config.host.as_str(), config.user.as_str(), config.port),
+            ("10.0.0.5", "ana", 5432)
+        );
+        assert_eq!(password.as_deref(), Some("secret"));
+        assert!(ConnectionConfig::from_url("mysql+ssh://web.example.com").is_err());
+        assert!(ConnectionConfig::from_url("mysql+ssh://a:b@web/root@db/x").is_err());
 
         assert!(ConnectionConfig::from_url("redis://localhost").is_err());
         assert!(ConnectionConfig::from_url("localhost").is_err());

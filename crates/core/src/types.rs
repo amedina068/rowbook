@@ -131,7 +131,34 @@ pub struct ColumnInfo {
     pub data_type: String,
     pub nullable: bool,
     pub default: Option<String>,
-    pub primary_key: bool,
+    /// The position in the primary key. The first position is 1.
+    pub primary_key: Option<u16>,
+}
+
+impl ColumnInfo {
+    pub fn is_key(&self) -> bool {
+        self.primary_key.is_some()
+    }
+
+    /// `true` if the values are numbers, from the name of the type.
+    pub fn is_numeric(&self) -> bool {
+        let name = self.data_type.to_lowercase();
+        let name = name.split(['(', ' ']).next().unwrap_or("");
+        let is_array = self.data_type.ends_with("[]");
+        !is_array
+            && (matches!(
+                name,
+                "int" | "integer" | "tinyint" | "smallint" | "mediumint" | "bigint"
+            ) || matches!(name, "numeric" | "decimal" | "real" | "double" | "float"))
+    }
+}
+
+/// `columns` in one table contain the same values as `references` in another table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKey {
+    pub columns: Vec<String>,
+    pub table: TableRef,
+    pub references: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
