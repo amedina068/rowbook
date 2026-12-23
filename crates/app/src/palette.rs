@@ -22,6 +22,7 @@ pub enum Place {
 pub enum Choice {
     Table(DbObject),
     Query(SavedQuery),
+    Database { name: String, is_open: bool },
     Reload,
     Command(&'static str, IconName, fn() -> Box<dyn Action>),
 }
@@ -31,6 +32,7 @@ impl Choice {
         match self {
             Self::Table(object) => &object.table.name,
             Self::Query(query) => query.title(),
+            Self::Database { name, .. } => name,
             Self::Reload => "Reload tables",
             Self::Command(label, ..) => label,
         }
@@ -40,6 +42,9 @@ impl Choice {
         let icon = match self {
             Self::Table(object) => object_icon(object),
             Self::Query(_) => IconName::SquareTerminal,
+            // A mark shows the database that is open.
+            Self::Database { is_open: true, .. } => IconName::Check,
+            Self::Database { .. } => IconName::Database,
             Self::Reload => IconName::RotateCw,
             Self::Command(_, icon, _) => *icon,
         };
@@ -50,7 +55,7 @@ impl Choice {
 }
 
 /// The commands for the data. The commands for the window are only in the menus.
-fn commands(place: Place) -> Vec<Choice> {
+fn commands(place: Place, has_databases: bool) -> Vec<Choice> {
     use Choice::Command;
     let mut commands = vec![Command("New query", IconName::SquarePen, || {
         Box::new(NewQuery)
@@ -86,6 +91,11 @@ fn commands(place: Place) -> Vec<Choice> {
             Command("Delete query", IconName::Trash, || Box::new(DeleteQuery)),
         ]),
     }
+    if has_databases {
+        commands.push(Command("Switch database", IconName::Database, || {
+            Box::new(SwitchDatabase)
+        }));
+    }
     commands.extend([
         Command("Search tables", IconName::Search, || Box::new(FocusSearch)),
         Choice::Reload,
@@ -106,44 +116,61 @@ pub fn object_icon(object: &DbObject) -> IconName {
     }
 }
 
-/// The groups of the palette. The best match comes first, so Enter usually does what the user
-/// wants.
+/// The choices that contain the text of the user. The best match comes first, so Enter usually does
+/// what the user wants.
+fn find(choices: Vec<Choice>, query: &str) -> Vec<Choice> {
+    let query = query.trim().to_lowercase();
+    let mut found: Vec<_> = choices
+        .into_iter()
+        .filter_map(|choice| {
+            let label = choice.label().to_lowercase();
+            let start = label.find(&query)?;
+            Some(((start != 0, start != 0 || label != query), choice))
+        })
+        .collect();
+    // The sort keeps the order of equal items.
+    found.sort_by_key(|(rank, _)| *rank);
+    found
+        .into_iter()
+        .map(|(_, choice)| choice)
+        .take(MAX_ITEMS)
+        .collect()
+}
+
+pub type Groups = Vec<(&'static str, Vec<Choice>)>;
+
+pub fn databases(names: &[String], open: &str, query: &str) -> Groups {
+    let choice = |name: &String| Choice::Database {
+        name: name.clone(),
+        is_open: name == open,
+    };
+    let found = find(names.iter().map(choice).collect(), query);
+    if found.is_empty() {
+        return Vec::new();
+    }
+    vec![("Databases", found)]
+}
+
+/// The groups of the palette.
 pub fn palette(
     objects: &[DbObject],
     saved: &[SavedQuery],
     place: Place,
+    has_databases: bool,
     query: &str,
-) -> Vec<(&'static str, Vec<Choice>)> {
-    let query = query.trim().to_lowercase();
-    let find = |choices: Vec<Choice>| {
-        let mut found: Vec<_> = choices
-            .into_iter()
-            .filter_map(|choice| {
-                let label = choice.label().to_lowercase();
-                let start = label.find(&query)?;
-                Some(((start != 0, start != 0 || label != query), choice))
-            })
-            .collect();
-        // The sort keeps the order of equal items.
-        found.sort_by_key(|(rank, _)| *rank);
-        found
-            .into_iter()
-            .map(|(_, choice)| choice)
-            .take(MAX_ITEMS)
-            .collect()
-    };
+) -> Groups {
     let tables = objects.iter().cloned().map(Choice::Table).collect();
     let saved = saved.iter().filter(|query| !query.is_empty());
     let saved = saved.cloned().map(Choice::Query).collect();
     let mut groups = vec![
-        ("Tables", find(tables)),
-        ("Queries", find(saved)),
-        ("Commands", find(commands(place))),
+        ("Tables", find(tables, query)),
+        ("Queries", find(saved, query)),
+        ("Commands", find(commands(place, has_databases), query)),
     ];
-    if query.is_empty() {
+    if query.trim().is_empty() {
         groups.rotate_right(1);
     }
-    groups.retain(|(_, choices): &(_, Vec<_>)| !choices.is_empty());
+    groups.retain(|(_, choices)| !choices.is_empty());
     groups
 }
 
@@ -151,14 +178,14 @@ pub fn palette(
 mod tests {
     use tablero_core::TableRef;
 
-    use super::{DbObject, ObjectKind, Place, palette};
+    use super::{DbObject, ObjectKind, Place, databases, palette};
 
     fn labels(query: &str) -> Vec<String> {
         let objects = ["open_orders", "order_items", "orders", "query_log"].map(|name| DbObject {
             table: TableRef::new(None, name),
             kind: ObjectKind::Table,
         });
-        let groups = palette(&objects, &[], Place::Nothing, query);
+        let groups = palette(&objects, &[], Place::Nothing, false, query);
         let choices = groups.iter().flat_map(|(_, choices)| choices);
         choices.map(|choice| choice.label().to_string()).collect()
     }
@@ -170,5 +197,19 @@ mod tests {
         assert_eq!(labels("Query"), ["query_log", "New query"]);
         assert_eq!(labels("")[0], "New query");
         assert!(labels("nothing").is_empty());
+    }
+
+    #[test]
+    fn a_text_finds_a_database() {
+        let names = ["old_shop", "shop"].map(String::from);
+        let find = |query| {
+            let groups = databases(&names, "shop", query);
+            let choices = groups.iter().flat_map(|(_, choices)| choices);
+            let labels = choices.map(|choice| choice.label().to_string());
+            labels.collect::<Vec<_>>()
+        };
+        assert_eq!(find(""), names);
+        assert_eq!(find("SHOP"), ["shop", "old_shop"]);
+        assert!(find("x").is_empty());
     }
 }

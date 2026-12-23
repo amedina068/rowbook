@@ -531,6 +531,71 @@ async fn follows_open_transactions(target: Target, open: &[&str], close: &str) {
     db.query(&format!("DROP TABLE {name}"), 1).await.unwrap();
 }
 
+/// A connection without a database shows all of them, and each one opens.
+async fn lists_databases(target: Target) {
+    let current = target.config.database.clone();
+    let db = target.connect().await.unwrap();
+    let name = format!("other_{}", Uuid::new_v4().simple());
+    db.query(&format!("CREATE DATABASE {name}"), 1)
+        .await
+        .unwrap();
+    let list = db.databases().await.unwrap();
+    assert_eq!(list.current.as_ref(), Some(&current));
+    assert!(list.names.contains(&name) && list.names.contains(&current));
+    let hidden = ["information_schema", "mysql", "sys", "template0"];
+    assert!(
+        !list
+            .names
+            .iter()
+            .any(|name| hidden.contains(&name.as_str()))
+    );
+
+    let mut other = target.clone();
+    other.config.database = name.clone();
+    let session = other.connect().await.unwrap();
+    assert_eq!(
+        session.databases().await.unwrap().current.as_ref(),
+        Some(&name)
+    );
+    assert_eq!(session.objects().await.unwrap(), []);
+    drop(session);
+
+    other.config.database.clear();
+    let session = other.connect().await.unwrap();
+    let list = session.databases().await.unwrap();
+    assert!(list.names.contains(&name));
+    if target.config.dialect == Dialect::MySql {
+        assert_eq!(list.current, None);
+        let error = session.query("SELECT * FROM missing", 1).await;
+        assert!(matches!(error, Err(Error::NoDatabase)), "{error:?}");
+    }
+    // PostgreSQL ends a closed session a moment later.
+    let force = match target.config.dialect {
+        Dialect::Postgres => " WITH (FORCE)",
+        _ => "",
+    };
+    db.query(&format!("DROP DATABASE {name}{force}"), 1)
+        .await
+        .unwrap();
+}
+
+/// The server looks for a database with the name of the user, and it does not find one.
+async fn opens_without_a_database(target: Target) {
+    let admin = target.connect().await.unwrap();
+    let user = format!("visitor_{}", Uuid::new_v4().simple());
+    let create = format!("CREATE ROLE {user} LOGIN PASSWORD 'visitor'");
+    admin.query(&create, 1).await.unwrap();
+    let mut visitor = target.clone();
+    visitor.config.user = user.clone();
+    visitor.config.database.clear();
+    visitor.password = Some("visitor".into());
+    let db = visitor.connect().await.unwrap();
+    let current = db.databases().await.unwrap().current;
+    assert_eq!(current.as_deref(), Some("postgres"));
+    drop(db);
+    admin.query(&format!("DROP ROLE {user}"), 1).await.unwrap();
+}
+
 async fn tls_modes(mut target: Target) {
     let database = target.connect().await.unwrap();
     let dialect = database.dialect();
@@ -583,6 +648,8 @@ async fn postgres() {
         one_statement_for_each_request(target.clone()).await;
         postgres_read_only(target.clone()).await;
         functions_keep_their_effects(target.clone()).await;
+        lists_databases(target.clone()).await;
+        opens_without_a_database(target.clone()).await;
         follows_open_transactions(target.clone(), &["BEGIN"], "COMMIT").await;
         keys_and_pages(target.clone()).await;
         opens_again(target).await;
@@ -601,6 +668,7 @@ async fn mysql() {
     if let Some(target) = Target::from_env("TABLERO_TEST_MYSQL") {
         contract(target.clone()).await;
         mysql_types(target.clone()).await;
+        lists_databases(target.clone()).await;
         follows_open_transactions(target.clone(), &["SET autocommit = 0"], "COMMIT").await;
         follows_open_transactions(target.clone(), &["START TRANSACTION"], "ROLLBACK").await;
         one_statement_for_each_request(target.clone()).await;
@@ -621,6 +689,7 @@ async fn mariadb() {
     if let Some(target) = Target::from_env("TABLERO_TEST_MARIADB") {
         contract(target.clone()).await;
         mysql_types(target.clone()).await;
+        lists_databases(target.clone()).await;
         follows_open_transactions(target.clone(), &["SET autocommit = 0"], "COMMIT").await;
         follows_open_transactions(target.clone(), &["START TRANSACTION"], "ROLLBACK").await;
         one_statement_for_each_request(target.clone()).await;

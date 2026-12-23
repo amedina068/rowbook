@@ -16,6 +16,14 @@ On Linux, use `Ctrl` where this file says `⌘`. The demo database is a shop wit
 2. Open the "…" menu of a connection. Edit it: change its name and its color.
 3. Remove a connection. The app asks first.
 
+## F-02b Switch database (PostgreSQL, MySQL, and MariaDB)
+
+1. Connect to a server without a database name. If the server has more than one, the sidebar shows the list of databases.
+2. Select a database. Its tables appear, and its name is at the top of the sidebar.
+3. Select **SQL**, write a query without a database name, and run it. It uses this database.
+4. Press `⌘K`, type a part of another name, and press `↵`. The query stays open and now uses the other database.
+5. Edit a cell and do not save it. Change to another database. The app asks first.
+
 ## F-03 Read a table
 
 1. Select a table. Its rows and the number of rows appear.

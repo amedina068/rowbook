@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use crate::{
-    ColumnInfo, ConnectionConfig, DbObject, Dialect, Error, ForeignKey, Result, ResultSet,
-    SafeMode, TableRef, sql, tunnel::Tunnel,
+    ColumnInfo, ConnectionConfig, Databases, DbObject, Dialect, Error, ForeignKey, Result,
+    ResultSet, SafeMode, TableRef, Value, sql, tunnel::Tunnel,
 };
 
 mod mysql;
@@ -27,6 +27,8 @@ const PING_TIMEOUT: Duration = Duration::from_secs(5);
 #[async_trait]
 trait Driver: Send + Sync {
     async fn version(&self) -> Result<String>;
+
+    async fn databases(&self) -> Result<Databases>;
 
     async fn objects(&self) -> Result<Vec<DbObject>>;
 
@@ -194,6 +196,11 @@ impl Connection {
             .await
     }
 
+    pub async fn databases(&self) -> Result<Databases> {
+        self.read(|session| async move { session.databases().await })
+            .await
+    }
+
     pub async fn objects(&self) -> Result<Vec<DbObject>> {
         self.read(|session| async move { session.objects().await })
             .await
@@ -304,6 +311,18 @@ fn check_affected(actual: u64, statement: &str) -> Result<()> {
         actual,
         statement: statement.into(),
     })
+}
+
+/// Reads rows with two columns: the name of a database, and `yes` if the session uses it.
+fn list_databases(rows: &[Vec<Value>], yes: &str) -> Databases {
+    let text = |value: &Value| value.display().unwrap_or_default();
+    Databases {
+        current: rows
+            .iter()
+            .find(|row| text(&row[1]) == yes)
+            .map(|row| text(&row[0])),
+        names: rows.iter().map(|row| text(&row[0])).collect(),
+    }
 }
 
 /// Joins the rows of a catalog query, one for each column, into foreign keys. The order of a row

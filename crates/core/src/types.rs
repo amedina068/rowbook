@@ -120,6 +120,14 @@ pub enum ObjectKind {
     View,
 }
 
+/// The databases of a server that the user can open. A SQLite file has none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Databases {
+    /// MySQL can have a session without a database.
+    pub current: Option<String>,
+    pub names: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbObject {
     pub table: TableRef,

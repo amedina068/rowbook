@@ -6,13 +6,13 @@ use std::{
 use async_trait::async_trait;
 use futures_util::{StreamExt, pin_mut};
 use tokio::sync::Mutex;
-use tokio_postgres::{CancelToken, Client, SimpleQueryMessage, config::SslMode};
+use tokio_postgres::{CancelToken, Client, SimpleQueryMessage, config::SslMode, error::SqlState};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use super::{Driver, Endpoint, NO_STOP, check_affected, group_foreign_keys};
+use super::{Driver, Endpoint, NO_STOP, check_affected, group_foreign_keys, list_databases};
 use crate::{
-    ColumnInfo, ConnectionConfig, DbObject, Dialect, Error, ForeignKey, ObjectKind, Result,
-    ResultSet, SafeMode, TableRef, TlsMode, Value, tls,
+    ColumnInfo, ConnectionConfig, Databases, DbObject, Dialect, Error, ForeignKey, ObjectKind,
+    Result, ResultSet, SafeMode, TableRef, TlsMode, Value, tls,
 };
 
 pub struct Postgres {
@@ -62,7 +62,16 @@ impl Postgres {
 
         let verify = config.tls == TlsMode::VerifyFull;
         let connector = MakeRustlsConnect::new(tls::client_config(verify)?);
-        let (client, connection) = options.connect(connector.clone()).await?;
+        let mut result = options.connect(connector.clone()).await;
+        // Without a name, the server uses the name of the user, but this database is not always
+        // there. The database `postgres` is there by default.
+        let is_missing =
+            |error: &tokio_postgres::Error| error.code() == Some(&SqlState::INVALID_CATALOG_NAME);
+        if config.database.is_empty() && result.as_ref().is_err_and(is_missing) {
+            options.dbname("postgres");
+            result = options.connect(connector.clone()).await;
+        }
+        let (client, connection) = result?;
         // The next query reports a lost connection, so this task has nothing to report.
         tokio::spawn(async move { drop(connection.await) });
 
@@ -174,6 +183,15 @@ impl Driver for Postgres {
     async fn version(&self) -> Result<String> {
         let result = self.metadata("SHOW server_version").await?;
         Ok(format!("PostgreSQL {}", text(&result.rows[0][0])))
+    }
+
+    async fn databases(&self) -> Result<Databases> {
+        let sql = "SELECT datname, datname = pg_catalog.current_database()
+            FROM pg_catalog.pg_database
+            WHERE datallowconn AND NOT datistemplate
+              AND pg_catalog.has_database_privilege(oid, 'CONNECT')
+            ORDER BY datname";
+        Ok(list_databases(&self.metadata(sql).await?.rows, "t"))
     }
 
     async fn objects(&self) -> Result<Vec<DbObject>> {
