@@ -23,14 +23,16 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use rowbook_core::{DbObject, Error, LastItem, QueryStore, SafeMode, SavedQuery, TableRef};
+use rowbook_core::{
+    DbObject, Error, LastItem, QueryStore, SafeMode, SavedQuery, TableRef, history,
+};
 
 use crate::{
     actions::*,
     catalog::{Catalog, SharedCatalog},
     dialogs::{self, Unsaved},
-    palette::{Choice, Groups, Place, databases, object_icon, palette},
-    query_tab::{QueryTab, SqlChanged, TablesChanged},
+    palette::{self, Choice, Groups, Place, databases, object_icon, palette},
+    query_tab::{QueryTab, Ran, SqlChanged, TablesChanged},
     runtime,
     table_tab::{OpenRow, SAVING, TableTab},
     ui::{BAR_HEIGHT, color_mark, content_bar, short_text},
@@ -80,7 +82,7 @@ pub struct Workspace {
     list: UniformListScrollHandle,
     /// Each item keeps its state, so the user can go to another item and come back.
     tables: HashMap<TableRef, (Entity<TableTab>, [Subscription; 3])>,
-    editors: HashMap<String, (Entity<QueryTab>, [Subscription; 4])>,
+    editors: HashMap<String, (Entity<QueryTab>, [Subscription; 5])>,
     active: Option<Item>,
     previous: Option<Item>,
     load_error: Option<SharedString>,
@@ -398,10 +400,16 @@ impl Workspace {
                 this.load_objects(window, cx);
             });
             let exports = self.follow_exports(&tab, window, cx);
+            let runs = cx.subscribe_in(&tab, window, |this, _, event: &Ran, window, cx| {
+                let dialect = this.session.config.dialect;
+                if let Err(error) = this.store.add_history(&event.0, dialect) {
+                    window.push_notification(error.to_string(), cx);
+                }
+            });
             // The sidebar shows if the query runs or has an open transaction.
             let status = cx.observe(&tab, |_, _, cx| cx.notify());
             self.editors
-                .insert(id.clone(), (tab, [events, tables, exports, status]));
+                .insert(id.clone(), (tab, [events, tables, exports, runs, status]));
         }
         self.show(Item::Query(id), window, cx);
     }
@@ -431,6 +439,70 @@ impl Workspace {
         self.queries.insert(0, query);
         self.open_query(id, window, cx);
         self.update_rows(cx);
+    }
+
+    fn show_history(&mut self, _: &ShowHistory, window: &mut Window, cx: &mut Context<Self>) {
+        let entries = match self.store.history() {
+            Ok(entries) => entries,
+            Err(error) => return window.push_notification(error.to_string(), cx),
+        };
+        if entries.is_empty() {
+            let message = "The history is empty. It shows the statements that you run.";
+            return window.push_notification(message, cx);
+        }
+        let choices = palette::history(entries, history::now());
+        self.open_choices(
+            "Search the queries that you ran",
+            window,
+            cx,
+            move |query| palette::find_history(&choices, query),
+        );
+    }
+
+    /// Opens a statement of the history, but does not run it. A query that has the same text opens
+    /// again, so the list does not fill with copies.
+    fn open_from_history(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let same = self.queries.iter().find(|query| {
+            let text = query.sql.trim().trim_end_matches(';');
+            text == sql.trim()
+        });
+        let id = match same {
+            Some(query) => query.id.clone(),
+            None => {
+                let query = SavedQuery {
+                    sql: sql.into(),
+                    ..SavedQuery::new()
+                };
+                let result = self.store.save(&query);
+                self.report(result, window, cx);
+                let id = query.id.clone();
+                self.queries.insert(0, query);
+                id
+            }
+        };
+        self.open_query(id, window, cx);
+        self.update_rows(cx);
+    }
+
+    fn clear_history(&mut self, _: &ClearHistory, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .title("Clear the query history?")
+                .description("The queries in the list stay. You cannot undo this.")
+                .show_cancel(true)
+                .ok_text("Clear")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        if let Err(error) = this.store.clear_history() {
+                            window.push_notification(error.to_string(), cx);
+                        }
+                    });
+                    true
+                })
+        });
     }
 
     /// The text goes to the disk after a short pause, so there is no command to save a query.
@@ -832,6 +904,7 @@ impl Workspace {
             Choice::Table(object) => self.choose_table(object, window, cx),
             Choice::Query(query) => self.open_query(query.id, window, cx),
             Choice::Database { name, .. } => self.switch_database(name, window, cx),
+            Choice::History(entry) => self.open_from_history(&entry.0.sql, window, cx),
             Choice::Reload => self.load_objects(window, cx),
             Choice::Command(_, _, action) => {
                 // A command for the open item needs the focus in this item.
@@ -937,6 +1010,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_palette))
             .on_action(cx.listener(Self::open_databases))
             .on_action(cx.listener(Self::new_query))
+            .on_action(cx.listener(Self::show_history))
+            .on_action(cx.listener(Self::clear_history))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::disconnect))
             .on_action(cx.listener(Self::focus_search))

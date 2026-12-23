@@ -1267,3 +1267,60 @@ fn an_export_writes_all_the_rows(cx: &mut TestAppContext) {
     app.keys("enter");
     assert!(!app.cx.did_prompt_for_new_path());
 }
+
+#[gpui_kit::test]
+fn the_history_opens_a_query_but_does_not_run_it(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.query("select name from people");
+    app.keys("secondary-enter");
+    app.idle();
+    // The user writes other text in the same query. The first text is only in the history.
+    app.workspace(|workspace, window, cx| {
+        let editor = workspace.active_query().unwrap().read(cx).editor();
+        editor.update(cx, |editor, cx| {
+            editor.set_value(
+                "-- Agent: Old\ndelete from people where id = 99",
+                window,
+                cx,
+            );
+        });
+    });
+    app.keys("secondary-enter");
+    app.click("ok");
+    app.idle();
+    // Without frames, the dialog does not return the focus.
+    app.workspace(|workspace, window, cx| {
+        let query = workspace.active_query().unwrap();
+        query.update(cx, |query, cx| query.focus(window, cx));
+    });
+    let text = |app: &mut Harness| {
+        app.workspace(|workspace, _, cx| {
+            let editor = workspace.active_query().unwrap().read(cx).editor();
+            editor.read(cx).value().to_string()
+        })
+    };
+    let show = |app: &mut Harness, words: &str| {
+        app.keys(if cfg!(target_os = "macos") {
+            "cmd-y"
+        } else {
+            "ctrl-shift-y"
+        });
+        app.type_text(words);
+        app.keys("enter");
+    };
+    show(&mut app, "people name");
+    assert_eq!(text(&mut app), "select name from people");
+    assert!(app.summaries().is_empty());
+    // The SQL of an agent keeps its mark.
+    show(&mut app, "delete");
+    assert_eq!(
+        text(&mut app),
+        "-- Agent: Old\ndelete from people where id = 99"
+    );
+    // A query with the same text opens again.
+    let count = |app: &mut Harness| app.workspace(|workspace, _, _| workspace.queries().len());
+    let before = count(&mut app);
+    show(&mut app, "people name");
+    assert_eq!(text(&mut app), "select name from people");
+    assert_eq!(count(&mut app), before);
+}

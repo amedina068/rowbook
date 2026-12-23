@@ -1,11 +1,14 @@
 //! The items of the command palette.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, command::CommandItem, h_flex, kbd::Kbd};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::{Icon, command::CommandItem, h_flex, kbd::Kbd, v_flex};
 use gpui_kit::{Action, ParentElement as _, SharedString, Styled as _, div};
-use rowbook_core::{DbObject, ObjectKind, SavedQuery};
+use rowbook_core::{DbObject, HistoryEntry, ObjectKind, Outcome, SavedQuery};
 
-use crate::actions::*;
+use std::rc::Rc;
+
+use crate::{actions::*, dialogs};
 
 /// The palette draws each item, and nobody reads a longer list.
 const MAX_ITEMS: usize = 100;
@@ -24,7 +27,12 @@ pub enum Place {
 pub enum Choice {
     Table(DbObject),
     Query(SavedQuery),
-    Database { name: String, is_open: bool },
+    Database {
+        name: String,
+        is_open: bool,
+    },
+    /// A statement that ran before, its text in one line, and its result.
+    History(Rc<(HistoryEntry, String, String)>),
     Reload,
     Command(&'static str, IconName, fn() -> Box<dyn Action>),
 }
@@ -35,6 +43,7 @@ impl Choice {
             Self::Table(object) => &object.table.name,
             Self::Query(query) => query.title(),
             Self::Database { name, .. } => name,
+            Self::History(entry) => &entry.1,
             Self::Reload => "Reload tables",
             Self::Command(label, ..) => label,
         }
@@ -47,9 +56,26 @@ impl Choice {
             // A mark shows the database that is open.
             Self::Database { is_open: true, .. } => IconName::Check,
             Self::Database { .. } => IconName::Database,
+            Self::History(_) => IconName::Clock,
             Self::Reload => IconName::RotateCw,
             Self::Command(_, icon, _) => *icon,
         };
+        if let Self::History(entry) = self {
+            // A list row does not show more than this.
+            let text: String = entry.1.chars().take(200).collect();
+            let (text, detail) = (SharedString::from(text), SharedString::from(&entry.2));
+            return CommandItem::new().label(text.clone()).child(move |_, cx| {
+                let detail = div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(detail.clone());
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .child(div().w_full().truncate().child(text.clone()))
+                    .child(detail)
+            });
+        }
         let label = SharedString::from(self.label().to_string());
         let item = CommandItem::new().label(label.clone()).icon(icon);
         let Self::Command(_, _, action) = *self else {
@@ -133,6 +159,10 @@ fn commands(place: Place, has_databases: bool) -> Vec<Choice> {
         }));
     }
     commands.extend([
+        Command("Query history", IconName::Clock, || Box::new(ShowHistory)),
+        Command("Clear the query history…", IconName::Trash, || {
+            Box::new(ClearHistory)
+        }),
         Choice::Reload,
         Command("Switch connection", IconName::Database, || {
             Box::new(SwitchConnection)
@@ -189,6 +219,54 @@ pub fn databases(names: &[String], open: &str, query: &str) -> Groups {
     vec![("Databases", found)]
 }
 
+/// For example `5 minutes ago`.
+fn age(seconds: u64) -> String {
+    let (count, unit) = match seconds {
+        0..60 => return "Now".into(),
+        60..3600 => (seconds / 60, "minute"),
+        3600..86400 => (seconds / 3600, "hour"),
+        _ => (seconds / 86400, "day"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural} ago")
+}
+
+pub fn history(entries: Vec<HistoryEntry>, now: u64) -> Vec<Choice> {
+    let choice = |entry: HistoryEntry| {
+        let result = match entry.outcome {
+            Outcome::Rows(count, false) => dialogs::rows(count),
+            Outcome::Rows(count, true) => format!("More than {}", dialogs::rows(count)),
+            Outcome::Changed(count) => format!("{} changed", dialogs::rows(count)),
+            Outcome::Failed => "Failed".into(),
+            Outcome::Stopped => "Stopped".into(),
+        };
+        let parts = [
+            age(now.saturating_sub(entry.time)),
+            result,
+            entry.database.clone(),
+        ];
+        let parts: Vec<_> = parts.into_iter().filter(|part| !part.is_empty()).collect();
+        let text = entry.sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        Choice::History(Rc::new((entry, text, parts.join(" · "))))
+    };
+    entries.into_iter().map(choice).collect()
+}
+
+/// The statements that contain all the words of the user, with the newest first.
+pub fn find_history(choices: &[Choice], query: &str) -> Groups {
+    let query = query.to_lowercase();
+    let words: Vec<&str> = query.split_whitespace().collect();
+    let found = choices.iter().filter(|choice| {
+        let text = choice.label().to_lowercase();
+        words.iter().all(|word| text.contains(word))
+    });
+    let found: Vec<_> = found.take(MAX_ITEMS).cloned().collect();
+    match found.is_empty() {
+        true => Vec::new(),
+        false => vec![("History", found)],
+    }
+}
+
 /// The groups of the palette.
 pub fn palette(
     objects: &[DbObject],
@@ -219,7 +297,10 @@ pub fn palette(
 mod tests {
     use rowbook_core::TableRef;
 
-    use super::{DbObject, ObjectKind, Place, databases, palette};
+    use super::{
+        DbObject, HistoryEntry, ObjectKind, Outcome, Place, databases, find_history, history,
+        palette,
+    };
 
     fn labels(query: &str) -> Vec<String> {
         let objects = ["open_orders", "order_items", "orders", "query_log"].map(|name| DbObject {
@@ -235,10 +316,34 @@ mod tests {
     fn the_best_match_is_first() {
         assert_eq!(labels("ord"), ["order_items", "orders", "open_orders"]);
         assert_eq!(labels("orders"), ["orders", "open_orders"]);
-        assert_eq!(labels("Query"), ["query_log", "New query"]);
+        assert_eq!(
+            labels("Query")[..3],
+            ["query_log", "Query history", "New query"]
+        );
         assert_eq!(labels("")[0], "open_orders");
         assert!(labels("").contains(&"New query".into()));
         assert!(labels("nothing").is_empty());
+    }
+
+    #[test]
+    fn words_find_a_statement() {
+        let entry = |sql: &str, time| HistoryEntry {
+            time,
+            database: "shop".into(),
+            sql: sql.into(),
+            outcome: Outcome::Changed(1),
+        };
+        let entries = vec![entry("select *\n from orders", 100), entry("select 1", 40)];
+        let choices = history(entries, 170);
+        let found = find_history(&choices, "ORDERS select");
+        assert_eq!(found[0].1.len(), 1);
+        assert_eq!(found[0].1[0].label(), "select * from orders");
+        let super::Choice::History(entry) = &found[0].1[0] else {
+            panic!("not a statement");
+        };
+        assert_eq!(entry.2, "1 minute ago · 1 row changed · shop");
+        assert_eq!(find_history(&choices, "")[0].1.len(), 2);
+        assert!(find_history(&choices, "nothing").is_empty());
     }
 
     #[test]
