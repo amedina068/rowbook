@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use crate::{
-    ColumnInfo, ConnectionConfig, Databases, DbObject, Dialect, Error, ForeignKey, Result,
-    ResultSet, SafeMode, TableRef, Value, sql, tunnel::Tunnel,
+    ColumnInfo, ConnectionConfig, Databases, DbObject, Dialect, Error, ForeignKey, IndexInfo,
+    Result, ResultSet, SafeMode, TableRef, Value, sql, tunnel::Tunnel,
 };
 
 mod mysql;
@@ -35,6 +35,9 @@ trait Driver: Send + Sync {
     async fn columns(&self, table: &TableRef) -> Result<Vec<ColumnInfo>>;
 
     async fn foreign_keys(&self, table: &TableRef) -> Result<Vec<ForeignKey>>;
+
+    /// The indexes, with the primary key first.
+    async fn indexes(&self, table: &TableRef) -> Result<Vec<IndexInfo>>;
 
     /// Runs one statement. Keeps a maximum of `max_rows` rows. If `stop_early` is set, it stops the
     /// server at the limit. Without it, a server driver reads the other rows and drops them.
@@ -240,6 +243,11 @@ impl Connection {
             .await
     }
 
+    pub async fn indexes(&self, table: &TableRef) -> Result<Vec<IndexInfo>> {
+        self.read(|session| async move { session.indexes(table).await })
+            .await
+    }
+
     /// Runs one statement. Keeps a maximum of `max_rows` rows.
     pub async fn query(&self, sql: &str, max_rows: usize) -> Result<ResultSet> {
         let _running = self.start();
@@ -388,4 +396,19 @@ fn group_foreign_keys(
         }
     }
     keys.into_iter().map(|(_, key)| key).collect()
+}
+
+/// Joins the rows of a catalog query, one for each column, into indexes. Each row has the index
+/// with one column.
+fn group_indexes(rows: impl IntoIterator<Item = IndexInfo>) -> Vec<IndexInfo> {
+    let mut indexes: Vec<IndexInfo> = Vec::new();
+    for row in rows {
+        match indexes.last_mut() {
+            Some(last) if last.name == row.name => last.columns.extend(row.columns),
+            _ => indexes.push(row),
+        }
+    }
+    // The sort keeps the order of the other indexes.
+    indexes.sort_by_key(|index| !index.primary);
+    indexes
 }
