@@ -100,14 +100,23 @@ pub struct Unsaved {
     pub transactions: usize,
     /// The queries that run now.
     pub running: usize,
+    /// An export runs now.
+    pub job: bool,
 }
 
 impl Unsaved {
     pub fn is_empty(self) -> bool {
-        self.changes == 0 && self.transactions == 0 && self.running == 0
+        self.changes == 0 && self.transactions == 0 && self.running == 0 && !self.job
     }
 
     fn question(self) -> (String, &'static str, &'static str) {
+        if self.job && self.changes == 0 && self.running == 0 && self.transactions == 0 {
+            return (
+                "Stop the export?".into(),
+                "It is not complete, so there will be no file.",
+                "Stop",
+            );
+        }
         if self.changes == 0 && self.running > 0 {
             return (
                 "Stop the query that runs?".into(),

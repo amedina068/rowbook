@@ -102,12 +102,27 @@ fn commands(place: Place, has_databases: bool) -> Vec<Choice> {
             Command("Copy as CSV", IconName::Copy, || Box::new(CopyCsv)),
             Command("Copy as JSON", IconName::Copy, || Box::new(CopyJson)),
             Command("Copy as INSERT", IconName::Copy, || Box::new(CopyInserts)),
+            Command("Export as CSV…", IconName::Download, || {
+                Box::new(ExportCsv)
+            }),
+            Command("Export as JSON…", IconName::Download, || {
+                Box::new(ExportJson)
+            }),
+            Command("Export as SQL…", IconName::Download, || {
+                Box::new(ExportSql)
+            }),
         ]),
         Place::Query => commands.extend([
             Command("Run statement", IconName::Play, || Box::new(RunQuery)),
             Command("Run all statements", IconName::Play, || Box::new(RunAll)),
             Command("Copy as CSV", IconName::Copy, || Box::new(CopyCsv)),
             Command("Copy as JSON", IconName::Copy, || Box::new(CopyJson)),
+            Command("Export as CSV…", IconName::Download, || {
+                Box::new(ExportCsv)
+            }),
+            Command("Export as JSON…", IconName::Download, || {
+                Box::new(ExportJson)
+            }),
             Command("Rename query", IconName::Pencil, || Box::new(RenameQuery)),
             Command("Delete query", IconName::Trash, || Box::new(DeleteQuery)),
         ]),

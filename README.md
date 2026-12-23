@@ -26,6 +26,7 @@ Rowbook has three goals:
 - Go from a foreign key to its row
 - See the structure of a table: columns, types, indexes, and foreign keys
 - Copy rows as text, CSV, JSON, or `INSERT`
+- Export a full table or a full result to a CSV, JSON, or SQL file
 - Remote servers through SSH. Rowbook uses your keys and your `~/.ssh/config`.
 - A color for each connection, for example red for production
 - An MCP server, so an AI agent can read the databases that you share
