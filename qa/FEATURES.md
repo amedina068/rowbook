@@ -1,0 +1,78 @@
+# Features and test steps
+
+On Linux, use `Ctrl` where this file says `⌘`. The demo database is a shop with customers, products, and orders.
+
+## F-01 Connect
+
+1. Start the app. The connection form or the list of connections appears.
+2. Paste `sqlite://` and the path of the demo database. The form fills its fields.
+3. Select **Connect**. The list of tables appears.
+4. Paste a URL with an incorrect host or file, and connect. A clear error appears in the form.
+5. Paste `postgres+ssh://deploy@server/user:password@127.0.0.1/shop`. **More options** opens with the SSH server.
+
+## F-02 Manage connections
+
+1. Select the connection name at the bottom of the sidebar. Go back to the list.
+2. Open the "…" menu of a connection. Edit it: change its name and its color.
+3. Remove a connection. The app asks first.
+
+## F-03 Read a table
+
+1. Select a table. Its rows and the number of rows appear.
+2. Scroll down in `orders`. More rows load.
+3. Select a column header. The rows change their order.
+4. Open `empty_table`. The app says that the table is empty.
+
+## F-04 Filter
+
+1. Press `⌘F`. Select a column and an operator, and type a value. Press `↵`.
+2. Add a second filter. Remove both.
+3. Right-click a cell. Select **Show only this value**.
+
+## F-05 Change data
+
+1. Press `↵` on a cell, type a value, and press `↵`. The cell has a color, and **Save…** appears.
+2. Add a row with `⌘I`. Delete a row with `⌫`. Undo with `⌘Z`.
+3. Press `⌘S`. The app shows the SQL. Select **Save**. The rows load again with the new values.
+4. Change a value and close the window. The app asks before it loses the change.
+5. Open `logs`. It has no primary key, so it is read-only, and the app says so.
+
+## F-06 Full value
+
+1. Select a cell in `customers.settings` and press `Space`. A panel shows the JSON.
+2. Move to a different cell. The panel shows its value.
+3. Change the text in the panel, then select a different cell. The change waits for **Save…**.
+4. Press `Esc` while you type in the panel. The old value returns.
+
+## F-07 Rows
+
+1. Select a cell. Press `⇧↓` two times. Three rows are selected.
+2. Press `⌘C`. Right-click for CSV, JSON, and INSERT.
+3. Press `⌫`. The rows wait for deletion. One `⌘Z` restores all of them.
+
+## F-08 Foreign key
+
+1. In `orders`, select a cell in `customer_id`. Press `⌘↵`. The customer appears.
+2. Press `⌘[`. The orders return.
+
+## F-09 Queries
+
+1. Press `⌘T`. Type `select * from ord`. The app suggests table names.
+2. Press `⌘↵`. The result appears.
+3. Type `delete from logs` and run it. The app warns, because there is no `WHERE`.
+4. Write two statements with `;`. Press `⌘⇧↵`. Both results appear.
+5. Leave the query and return. The text is there. Its first line is its name in the list.
+
+## F-10 Commands
+
+1. Press `⌘P`. Type a part of a table name or of a command. Press `↵`.
+2. Use **Switch light and dark**.
+
+## F-11 Agent access (MCP)
+
+1. Edit a connection. In **More options**, turn on the agent access, and save.
+2. Run the app with `TABLERO_CONFIG_DIR=<config>` and the argument `mcp`. It speaks JSON-RPC on stdin and stdout.
+3. The tools are `list_connections`, `list_tables`, `describe_table`, `run_query`, and `suggest_query`.
+4. `run_query` reads rows, and it refuses each change.
+5. `suggest_query` adds a query to the list in the app. The query does not run.
+6. Turn off the agent access. The next call fails.

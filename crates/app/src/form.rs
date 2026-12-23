@@ -396,11 +396,12 @@ impl ConnectionForm {
                 this.config.agent_access = *value;
                 cx.notify();
             }));
-        let setup = h_flex()
+        let setup = v_flex()
+            .items_start()
             .gap_2()
             .child(
                 div()
-                    .flex_1()
+                    .w_full()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(

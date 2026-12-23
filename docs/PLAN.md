@@ -28,7 +28,8 @@ The source is the public site and the public documentation of TablePlus, read in
 | Safe modes for each connection, with six levels | Reduce to three: off, ask, read-only |
 | The free version has a limit for tabs and filters | No limits |
 | About 25 databases | Start with four, and do them well |
-| Metrics, plugins, AI, diagrams | Not in the first versions |
+| Metrics, plugins, diagrams | Not in the first versions |
+| AI in the app | No. An agent connects from outside through MCP. |
 
 ## Similar open source projects
 
@@ -52,9 +53,11 @@ crates/app    GPUI interface. It contains no SQL.
 
 - **GPUI with gpui-kit** draws with Metal on macOS. It gives a virtual table, a code editor, and accessibility.
 - **Text protocol.** The drivers read all values as text from the server. As a result, a new or unusual type always shows correctly.
-- **Two sessions for each connection.** One session reads the tables and saves changes. The other session runs the SQL of the editor. A slow query does not block the tables.
+- **More than one session for each connection.** One session reads the tables and saves changes. Each query has its own session, so a slow query or an open transaction does not affect other work. A session opens when it is necessary.
+- **A lost session opens again.** Tablero repeats only its own reads. It never repeats a statement of the user.
 - **Staged changes** use the primary key. A table without a primary key is read-only.
 - **SSH** uses the `ssh` program of the system, so keys, agents, and `~/.ssh/config` work.
+- **MCP** is the same program with the argument `mcp`. It opens its own read-only sessions. It has no path to write data: a suggestion is a saved query.
 
 ## Version 0.1: read and edit
 
@@ -66,17 +69,19 @@ crates/app    GPUI interface. It contains no SQL.
 - [x] SQL editor with suggestions, more than one result, and cancel
 - [x] Command palette, light and dark
 - [ ] First run on a real Mac: menus, keychain, window buttons, scroll, fonts
-- [ ] SSH tunnel test against a real server
+- [x] SSH tunnel test against a real SSH server
 
 ## Version 0.2: daily use
 
-- [ ] Open the last table or query after a restart
-- [ ] Panel for the full value of one cell: long text and JSON
-- [ ] Copy rows as CSV, JSON, and SQL. Export a result.
-- [ ] Go to the row of a foreign key
+- [x] Open the last table or query after a restart
+- [x] Panel for the full value of one cell: long text and JSON
+- [x] Copy rows as CSV, JSON, and SQL
+- [ ] Export a full table or result to a file
+- [x] Go to the row of a foreign key
 - [ ] Switch the database or the schema without a new connection
-- [ ] Color for a connection, for example red for production
-- [ ] MCP server, so an agent can read the database. A write must still need the approval of the user.
+- [x] Color for a connection, for example red for production
+- [x] SSH servers in the URL and from `~/.ssh/config`
+- [x] MCP server, so an agent can read the database. A write needs the approval of the user.
 
 ## Version 0.3: distribution
 
