@@ -1,0 +1,500 @@
+//! Tests of the complete app. They use a real SQLite file and real key presses.
+
+use std::time::{Duration, Instant};
+
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Context, Entity, SharedString, TestAppContext,
+    VisualTestContext, Window, WindowOptions,
+    test::{TestQueryExt as _, TestWindowExt as _},
+};
+use tablero_core::{ConnectionConfig, ConnectionStore, Dialect, SafeMode, connect};
+use tempfile::TempDir;
+
+use crate::{app::AppView, runtime, workspace::Workspace};
+
+struct Harness {
+    folder: TempDir,
+    window: AnyWindowHandle,
+    app: Entity<AppView>,
+    cx: TestAppContext,
+}
+
+fn block<T: Send + 'static>(future: impl Future<Output = T> + Send + 'static) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    drop(runtime::run(async move {
+        _ = sender.send(future.await);
+    }));
+    receiver.recv_timeout(Duration::from_secs(10)).unwrap()
+}
+
+impl Harness {
+    fn new(safe_mode: SafeMode, cx: &mut TestAppContext) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("shop.db");
+        std::fs::File::create(&path).unwrap();
+        let config = ConnectionConfig {
+            name: "Shop".into(),
+            database: path.display().to_string(),
+            ..ConnectionConfig::new(Dialect::Sqlite)
+        };
+        let setup = config.clone();
+        block(async move {
+            let driver = connect(&setup, None).await.unwrap();
+            for sql in [
+                "create table people (id integer primary key, name text not null, city text)",
+                "insert into people values (1, 'Ana', 'Lima'), (2, 'Luis', null), (3, 'Eva', '')",
+                "create table pets (id integer primary key, name text)",
+                "create table log (line text)",
+            ] {
+                driver.query(sql, 1).await.unwrap();
+            }
+        });
+        let store = ConnectionStore::new(folder.path().join("connections.json"));
+        store
+            .save(&[ConnectionConfig {
+                safe_mode,
+                ..config
+            }])
+            .unwrap();
+
+        cx.executor().allow_parking();
+        let app = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::actions::init(cx);
+            crate::theme::apply(None, cx);
+            let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let result = slot.clone();
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                let app = cx.new(|cx| AppView::new(store, window, cx));
+                *slot.borrow_mut() = Some(app.clone());
+                app
+            })
+            .detach();
+            result
+        });
+        cx.run_until_parked();
+        let app = app.borrow_mut().take().unwrap();
+        let window = cx.windows()[0];
+        let mut harness = Self {
+            folder,
+            window,
+            app,
+            cx: cx.clone(),
+        };
+        // The connection is the first item, so the keyboard is sufficient to open it.
+        harness.keys("tab tab enter");
+        harness.connected();
+        harness
+    }
+
+    fn connected(&mut self) {
+        self.wait("the workspace", |app, cx| {
+            let workspace = app.read(cx).workspace();
+            workspace.is_some_and(|workspace| !workspace.read(cx).objects().is_empty())
+        });
+    }
+
+    fn wait(&mut self, what: &str, ready: impl Fn(&Entity<AppView>, &App) -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.cx.run_until_parked();
+            let app = self.app.clone();
+            if self.cx.update(|cx| ready(&app, cx)) {
+                return;
+            }
+            assert!(Instant::now() < end, "{what} did not appear in 10 seconds");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn idle(&mut self) {
+        self.wait("the result", |app, cx| {
+            let workspace = app.read(cx).workspace().unwrap();
+            let workspace = workspace.read(cx);
+            let table = workspace.active_table();
+            let query = workspace.active_query();
+            table.is_none_or(|tab| tab.read(cx).is_idle())
+                && query.is_none_or(|tab| tab.read(cx).is_idle())
+        });
+    }
+
+    /// Clicks an element, for example `ok` or `cancel` in the open dialog.
+    fn click(&mut self, id: impl Into<SharedString>) {
+        let id = id.into();
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(id, cx);
+            })
+            .unwrap();
+        self.cx.run_until_parked();
+    }
+
+    fn has(&mut self, label: &str) -> bool {
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find_by_label(label).is_some()
+            })
+            .unwrap()
+    }
+
+    fn keys(&mut self, keys: &str) {
+        for key in keys.split(' ') {
+            self.cx
+                .update_window(self.window, |_, window, cx| window.press(key, cx))
+                .unwrap();
+            self.cx.run_until_parked();
+        }
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.cx.simulate_input(self.window, text);
+        self.cx.run_until_parked();
+    }
+
+    fn workspace<R>(
+        &mut self,
+        work: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) -> R,
+    ) -> R {
+        let app = self.app.clone();
+        let result = self.cx.update_window(self.window, |_, window, cx| {
+            let workspace = app.read(cx).workspace().unwrap();
+            workspace.update(cx, |workspace, cx| work(workspace, window, cx))
+        });
+        self.cx.run_until_parked();
+        result.unwrap()
+    }
+
+    fn open(&mut self, name: &str) {
+        self.workspace(|workspace, window, cx| {
+            let mut objects = workspace.objects().into_iter();
+            let object = objects.find(|object| object.table.name == name).unwrap();
+            workspace.open_table(object, window, cx);
+        });
+        self.idle();
+    }
+
+    fn select(&mut self, row: usize, column: usize) {
+        self.workspace(|workspace, _, cx| {
+            let grid = workspace.active_table().unwrap().read(cx).grid();
+            grid.update(cx, |grid, cx| grid.set_selected_cell(row, column, cx));
+        });
+    }
+
+    /// Does the same work as a click on the header.
+    fn sort_by(&mut self, column: usize) {
+        self.workspace(|workspace, window, cx| {
+            let grid = workspace.active_table().unwrap().read(cx).grid();
+            grid.update(cx, |grid, cx| {
+                grid.delegate_mut().sort_next(column, window, cx)
+            });
+        });
+        self.idle();
+    }
+
+    fn change_count(&mut self) -> usize {
+        self.workspace(|workspace, _, cx| workspace.change_count(cx))
+    }
+
+    fn query(&mut self, sql: &str) {
+        self.keys("secondary-t");
+        self.workspace(|workspace, window, cx| {
+            let editor = workspace.active_query().unwrap().read(cx).editor();
+            editor.update(cx, |editor, cx| {
+                editor.set_value(sql.to_string(), window, cx);
+            });
+        });
+    }
+
+    fn summaries(&mut self) -> Vec<String> {
+        self.workspace(|workspace, _, cx| {
+            let tab = workspace.active_query().unwrap();
+            tab.read(cx).summaries()
+        })
+    }
+
+    /// Reads the file through a new connection, so the result does not come from the app.
+    fn stored(&self, sql: &'static str) -> Vec<Vec<Option<String>>> {
+        let path = self.folder.path().join("shop.db").display().to_string();
+        block(async move {
+            let config = ConnectionConfig {
+                database: path,
+                ..ConnectionConfig::new(Dialect::Sqlite)
+            };
+            let driver = connect(&config, None).await.unwrap();
+            let rows = driver.query(sql, 100).await.unwrap().rows;
+            let text =
+                |row: Vec<tablero_core::Value>| row.iter().map(|value| value.display()).collect();
+            rows.into_iter().map(text).collect()
+        })
+    }
+
+    fn names(&self) -> Vec<String> {
+        let rows = self.stored("select name from people order by id");
+        rows.into_iter()
+            .map(|row| row[0].clone().unwrap())
+            .collect()
+    }
+}
+
+#[gpui_kit::test]
+fn changes_stay_local_until_the_user_saves_them(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::ConfirmWrites, cx);
+    app.open("people");
+
+    app.select(0, 1);
+    app.keys("enter secondary-a");
+    app.type_text("O'Hara");
+    app.keys("enter");
+    app.select(1, 1);
+    app.keys("backspace");
+    app.keys("secondary-i");
+    app.type_text("Noa");
+    app.keys("enter");
+    assert_eq!(app.change_count(), 3);
+    assert_eq!(app.names(), ["Ana", "Luis", "Eva"]);
+
+    app.keys("secondary-s");
+    assert_eq!(app.names(), ["Ana", "Luis", "Eva"]);
+    app.click("ok");
+    app.idle();
+    assert_eq!(app.change_count(), 0);
+    assert_eq!(app.names(), ["O'Hara", "Eva", "Noa"]);
+}
+
+#[gpui_kit::test]
+fn an_edit_without_a_change_keeps_null(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::ConfirmWrites, cx);
+    app.open("people");
+    app.select(1, 2);
+    app.keys("enter enter");
+    assert_eq!(app.change_count(), 0);
+
+    app.keys("enter");
+    app.type_text("Quito");
+    app.keys("escape");
+    assert_eq!(app.change_count(), 0);
+
+    app.keys("enter");
+    app.type_text("Quito");
+    app.keys("enter");
+    assert_eq!(app.change_count(), 1);
+    app.keys("secondary-z");
+    assert_eq!(app.change_count(), 0);
+    app.keys("secondary-shift-z");
+    assert_eq!(app.change_count(), 1);
+}
+
+#[gpui_kit::test]
+fn a_failed_save_changes_nothing_and_keeps_the_edits(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.open("people");
+    app.select(0, 1);
+    app.keys("enter secondary-a");
+    app.type_text("Zoe");
+    app.keys("enter");
+    // The new row uses the primary key of a row that exists.
+    app.keys("secondary-i");
+    app.type_text("Noa");
+    app.keys("enter");
+    app.select(3, 0);
+    app.keys("enter");
+    app.type_text("2");
+    app.keys("enter secondary-s");
+    app.idle();
+    assert_eq!(app.names(), ["Ana", "Luis", "Eva"]);
+    assert!(app.change_count() > 0);
+}
+
+#[gpui_kit::test]
+fn a_read_only_connection_refuses_changes(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::ReadOnly, cx);
+    app.open("people");
+    app.select(0, 1);
+    app.keys("enter");
+    app.type_text("Zoe");
+    app.keys("enter backspace secondary-i");
+    assert_eq!(app.change_count(), 0);
+
+    app.query("update people set name = 'x' where id = 1");
+    app.keys("secondary-enter");
+    app.idle();
+    assert_eq!(app.summaries(), ["Error"]);
+    assert_eq!(app.names(), ["Ana", "Luis", "Eva"]);
+}
+
+#[gpui_kit::test]
+fn a_table_without_a_key_is_read_only(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::ConfirmWrites, cx);
+    app.open("log");
+    app.keys("secondary-i");
+    assert_eq!(app.change_count(), 0);
+}
+
+#[gpui_kit::test]
+fn the_editor_asks_before_it_changes_data(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::ConfirmWrites, cx);
+    app.query("select * from people; update people set city = 'Oslo'; select 1");
+    app.keys("secondary-shift-enter");
+    app.click("cancel");
+    app.idle();
+    assert!(app.summaries().is_empty());
+
+    app.keys("secondary-shift-enter");
+    app.click("ok");
+    app.idle();
+    let summaries = app.summaries();
+    assert!(summaries[0].starts_with("3 rows ·"), "{summaries:?}");
+    assert!(
+        summaries[1].starts_with("3 rows changed ·"),
+        "{summaries:?}"
+    );
+    assert!(summaries[2].starts_with("1 row ·"), "{summaries:?}");
+    let cities = app.stored("select distinct city from people");
+    assert_eq!(cities, [[Some("Oslo".to_string())]]);
+}
+
+#[gpui_kit::test]
+fn an_error_stops_the_next_statements(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.query("select * from nothing; update people set name = 'x' where id = 1");
+    app.keys("secondary-shift-enter");
+    app.idle();
+    assert_eq!(app.summaries(), ["Error"]);
+    assert_eq!(app.names(), ["Ana", "Luis", "Eva"]);
+}
+
+#[gpui_kit::test]
+fn another_table_does_not_remove_changes(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::ConfirmWrites, cx);
+    app.open("people");
+    app.select(0, 0);
+    app.keys("backspace");
+    app.open("pets");
+    assert_eq!(app.change_count(), 1);
+    app.keys("ctrl-tab");
+    app.idle();
+    app.keys("secondary-s");
+    app.click("ok");
+    app.idle();
+    assert_eq!(app.change_count(), 0);
+    assert_eq!(app.names(), ["Luis", "Eva"]);
+}
+
+#[gpui_kit::test]
+fn a_query_is_saved_without_a_command(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::ConfirmWrites, cx);
+    let titles = |app: &mut Harness| {
+        app.workspace(|workspace, _, _| {
+            let queries = workspace.queries().iter();
+            Vec::from_iter(queries.map(|query| query.title().to_string()))
+        })
+    };
+    app.keys("secondary-t");
+    app.type_text("select 42");
+    // An empty query goes away when the user leaves it.
+    app.keys("secondary-t");
+    assert_eq!(titles(&mut app), ["New query", "select 42"]);
+    app.open("people");
+    assert_eq!(titles(&mut app), ["select 42"]);
+
+    // A new session reads the query from the disk.
+    app.keys("secondary-shift-k");
+    let store = ConnectionStore::new(app.folder.path().join("connections.json"));
+    let id = store.load().unwrap()[0].id;
+    app.click(format!("connection-{id}"));
+    app.connected();
+    assert_eq!(titles(&mut app), ["select 42"]);
+
+    app.keys("secondary-t");
+    app.type_text("select 43");
+    app.workspace(|workspace, window, cx| workspace.delete_active_query(window, cx));
+    app.click("cancel");
+    assert_eq!(titles(&mut app).len(), 2);
+    app.workspace(|workspace, window, cx| workspace.delete_active_query(window, cx));
+    app.click("ok");
+    assert_eq!(titles(&mut app), ["select 42"]);
+}
+
+#[gpui_kit::test]
+fn a_scroll_to_the_end_loads_more_rows(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.query(
+        "with recursive n(i) as (select 1 union all select i + 1 from n where i < 700) \
+         insert into pets select i, 'pet' from n",
+    );
+    app.keys("secondary-enter");
+    app.idle();
+    app.open("pets");
+    let rows = |app: &Entity<AppView>, cx: &App| {
+        let workspace = app.read(cx).workspace().unwrap();
+        let grid = workspace.read(cx).active_table().unwrap().read(cx).grid();
+        grid.read(cx).delegate().rows.len()
+    };
+    for (shown, next) in [(300, 600), (600, 700)] {
+        app.wait("a page", |app, cx| rows(app, cx) == shown);
+        app.workspace(|workspace, _, cx| {
+            let grid = workspace.active_table().unwrap().read(cx).grid();
+            grid.update(cx, |grid, cx| grid.scroll_to_row(shown - 1, cx));
+        });
+        app.has("pets");
+        app.wait("the next page", |app, cx| rows(app, cx) == next);
+    }
+    let is_complete = app.workspace(|workspace, _, cx| {
+        let grid = workspace.active_table().unwrap().read(cx).grid();
+        !grid.read(cx).delegate().has_more
+    });
+    assert!(is_complete);
+}
+
+#[gpui_kit::test]
+fn a_filter_shows_only_the_rows_that_match(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::ConfirmWrites, cx);
+    app.open("people");
+    app.keys("secondary-f");
+    app.type_text("u");
+    app.keys("enter");
+    app.idle();
+    let rows = app.workspace(|workspace, _, cx| {
+        let grid = workspace.active_table().unwrap().read(cx).grid();
+        grid.read(cx).delegate().rows.len()
+    });
+    assert_eq!(rows, 1);
+}
+
+#[gpui_kit::test]
+fn a_click_on_a_header_sorts_the_rows(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::ConfirmWrites, cx);
+    app.open("people");
+    let first = |app: &mut Harness| {
+        app.workspace(|workspace, _, cx| {
+            let grid = workspace.active_table().unwrap().read(cx).grid();
+            grid.read(cx).delegate().text(0, 1).unwrap()
+        })
+    };
+    for expected in ["Ana", "Luis", "Ana"] {
+        app.sort_by(1);
+        assert_eq!(first(&mut app), expected);
+    }
+}
+
+#[gpui_kit::test]
+fn the_window_does_not_close_with_changes(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::ConfirmWrites, cx);
+    app.open("people");
+    app.select(0, 0);
+    app.keys("backspace");
+    let mut window = VisualTestContext::from_window(app.window, &app.cx);
+    assert!(!window.simulate_close());
+    assert!(app.has("Keep editing"));
+    app.click("cancel");
+    assert_eq!(app.change_count(), 1);
+
+    app.keys("secondary-q");
+    assert!(app.has("Keep editing"));
+    app.click("cancel");
+
+    app.keys("secondary-z");
+    assert!(window.simulate_close());
+}
