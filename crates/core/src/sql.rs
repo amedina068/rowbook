@@ -165,6 +165,223 @@ pub fn split(sql: &str, dialect: Dialect) -> Vec<Range<usize>> {
     split_at_semicolons(sql, dialect)
 }
 
+/// One part of a script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Step {
+    Statement(Range<usize>),
+    /// `COPY ... FROM stdin` of PostgreSQL, and the data after it.
+    Copy(Range<usize>, Range<usize>),
+}
+
+impl Step {
+    pub fn statement(&self) -> Range<usize> {
+        let (Self::Statement(range) | Self::Copy(range, _)) = self;
+        range.clone()
+    }
+}
+
+/// Reads a script one statement at a time, so a large file does not need a list of all its tokens.
+/// It also knows the data and the commands that dump programs write.
+pub(crate) struct Script<'a> {
+    sql: &'a str,
+    dialect: Dialect,
+    at: usize,
+    delimiter: &'a str,
+    /// A position and the number of its line.
+    counted: (usize, u64),
+}
+
+impl<'a> Script<'a> {
+    pub fn new(sql: &'a str, dialect: Dialect) -> Self {
+        Self {
+            sql,
+            dialect,
+            at: 0,
+            delimiter: ";",
+            counted: (0, 1),
+        }
+    }
+
+    /// The number of the line. The position must not go back.
+    pub fn line_of(&mut self, at: usize) -> u64 {
+        let (from, line) = self.counted;
+        let new = self.sql.as_bytes()[from..at].iter();
+        self.counted = (at, line + new.filter(|byte| **byte == b'\n').count() as u64);
+        self.counted.1
+    }
+
+    /// An error has the number of the line.
+    pub fn next_step(&mut self) -> Option<Result<Step, (u64, String)>> {
+        loop {
+            let rest = &self.sql[self.at..];
+            let spaces = rest.len() - rest.trim_start().len();
+            self.at += spaces;
+            let rest = &self.sql[self.at..];
+            if rest.is_empty() {
+                return None;
+            }
+            let line = rest.lines().next().unwrap_or("");
+            // MySQL runs a comment that starts with `/*!`. MariaDB writes the version 999999 to
+            // say that no server runs the comment.
+            let runs = self.dialect == Dialect::MySql
+                && (rest.starts_with("/*!")
+                    || rest.starts_with("/*M!") && !rest.starts_with("/*M!999999"));
+            if !runs && let Some(len) = comment_len(rest, self.dialect) {
+                self.at += len;
+                continue;
+            }
+            let command = match self.dialect {
+                Dialect::Postgres => rest.starts_with('\\').then_some("psql"),
+                Dialect::Sqlite => rest.starts_with('.').then_some("sqlite3"),
+                Dialect::MySql => None,
+            };
+            if let Some(program) = command {
+                let name = line.split_whitespace().next().unwrap_or("");
+                // `pg_dump` writes these two. They protect only `psql`.
+                if matches!(name, "\\restrict" | "\\unrestrict") {
+                    self.at += line.len();
+                    continue;
+                }
+                let message =
+                    format!("{name} is a command of the program {program}. Rowbook runs only SQL.");
+                return Some(Err((self.line_of(self.at), message)));
+            }
+            if self.dialect == Dialect::MySql
+                && let Some(new) = delimiter(line)
+            {
+                self.delimiter = new;
+                self.at += line.len();
+                continue;
+            }
+            let start = self.at;
+            let end = self.statement_end(start);
+            self.at = (end + self.delimiter.len()).min(self.sql.len());
+            let range = trimmed(self.sql, start..end);
+            if range.is_empty() {
+                continue;
+            }
+            if self.dialect == Dialect::Postgres && reads_stdin(&self.sql[range.clone()]) {
+                return Some(self.copy(range));
+            }
+            return Some(Ok(Step::Statement(range)));
+        }
+    }
+
+    fn copy(&mut self, statement: Range<usize>) -> Result<Step, (u64, String)> {
+        let rest = &self.sql[self.at..];
+        let start = self.at + rest.find('\n').map_or(rest.len(), |end| end + 1);
+        let mut at = start;
+        for line in self.sql[start..].split_inclusive('\n') {
+            if line.trim_end_matches(['\r', '\n']) == "\\." {
+                self.at = at + line.len();
+                return Ok(Step::Copy(statement, start..at));
+            }
+            at += line.len();
+        }
+        let line = self.line_of(statement.start);
+        Err((line, "The data of this COPY has no end.".into()))
+    }
+
+    /// The position of the delimiter that ends the statement.
+    fn statement_end(&self, start: usize) -> usize {
+        let has_body = self.dialect != Dialect::Postgres || self.delimiter == ";";
+        let mut from = start;
+        loop {
+            let Some(end) = self.find_delimiter(from) else {
+                return self.sql.len();
+            };
+            let head = &self.sql[start..end];
+            let can_have_body = has_body
+                && self.delimiter == ";"
+                && head
+                    .get(..6)
+                    .is_some_and(|w| w.eq_ignore_ascii_case("CREATE"));
+            if !can_have_body {
+                return end;
+            }
+            // In the body of a trigger, a semicolon does not end the statement. Then the
+            // semicolon stays in the range.
+            let parts = split_at_semicolons(&self.sql[start..=end], self.dialect);
+            if parts.first().is_none_or(|part| start + part.end <= end) {
+                return end;
+            }
+            from = end + 1;
+        }
+    }
+
+    /// The next delimiter that is not in a comment, a text, or a name.
+    fn find_delimiter(&self, from: usize) -> Option<usize> {
+        let bytes = self.sql.as_bytes();
+        let mut at = from;
+        // The end of the word `E`, which starts a text with backslashes in PostgreSQL.
+        let mut escape = None;
+        while at < bytes.len() {
+            let rest = &self.sql[at..];
+            let byte = bytes[at];
+            if rest.starts_with(self.delimiter) {
+                return Some(at);
+            }
+            at += if matches!(byte, b'\'' | b'"' | b'`') {
+                let backslash = byte == b'\'' && escape == Some(at)
+                    || self.dialect == Dialect::MySql && byte != b'`';
+                quoted_len(rest.as_bytes(), backslash)
+            } else if let Some(len) = comment_len(rest, self.dialect) {
+                len
+            } else if byte == b'[' && self.dialect == Dialect::Sqlite {
+                rest.find(']').map_or(rest.len(), |end| end + 1)
+            } else if byte == b'$'
+                && self.dialect == Dialect::Postgres
+                && let Some(len) = dollar_quoted_len(rest)
+            {
+                len
+            } else if byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80 {
+                let is_end = |c: char| !(is_name(c) || c == '$' && self.delimiter == ";");
+                let len = rest.find(is_end).unwrap_or(rest.len());
+                if self.dialect == Dialect::Postgres && rest[..len].eq_ignore_ascii_case("E") {
+                    escape = Some(at + len);
+                }
+                len
+            } else {
+                1
+            };
+            at = at.min(bytes.len());
+        }
+        None
+    }
+}
+
+/// The first words of a statement, without the text in quotes. A dump can have very long
+/// statements, and their start is sufficient.
+pub(crate) fn first_words(statement: &str, dialect: Dialect) -> Vec<String> {
+    let end = statement.char_indices().nth(200);
+    let head = &statement[..end.map_or(statement.len(), |(end, _)| end)];
+    let words = scan(head, dialect)
+        .into_iter()
+        .filter_map(|(token, _)| match token {
+            Token::Word(word) => Some(word),
+            _ => None,
+        });
+    words.collect()
+}
+
+fn reads_stdin(statement: &str) -> bool {
+    let is_copy = statement
+        .get(..4)
+        .is_some_and(|w| w.eq_ignore_ascii_case("COPY"));
+    is_copy && {
+        let words: Vec<_> = scan(statement, Dialect::Postgres)
+            .into_iter()
+            .filter_map(|(token, _)| match token {
+                Token::Word(word) => Some(word),
+                _ => None,
+            })
+            .collect();
+        words
+            .windows(2)
+            .any(|pair| pair[0] == "FROM" && pair[1] == "STDIN")
+    }
+}
+
 /// The new delimiter in a line such as `DELIMITER $$`. The `mysql` program reads this command, and
 /// the server does not know it.
 fn delimiter(line: &str) -> Option<&str> {

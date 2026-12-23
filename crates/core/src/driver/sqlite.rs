@@ -225,6 +225,15 @@ impl Driver for Sqlite {
         .await
     }
 
+    async fn run(&self, sql: &str) -> Result<u64> {
+        let sql = sql.to_string();
+        self.with(move |connection| {
+            connection.execute_batch(&sql)?;
+            Ok(0)
+        })
+        .await
+    }
+
     async fn export(&self, sql: &str, mut out: FileWriter) -> Result<u64> {
         let sql = sql.to_string();
         self.with(move |connection| {

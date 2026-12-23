@@ -93,6 +93,12 @@ pub fn confirm_sql(
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Work {
+    Export,
+    Import,
+}
+
 /// The work that the user loses.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Unsaved {
@@ -100,22 +106,29 @@ pub struct Unsaved {
     pub transactions: usize,
     /// The queries that run now.
     pub running: usize,
-    /// An export runs now.
-    pub job: bool,
+    /// An export or an import runs now.
+    pub job: Option<Work>,
 }
 
 impl Unsaved {
     pub fn is_empty(self) -> bool {
-        self.changes == 0 && self.transactions == 0 && self.running == 0 && !self.job
+        self.changes == 0 && self.transactions == 0 && self.running == 0 && self.job.is_none()
     }
 
     fn question(self) -> (String, &'static str, &'static str) {
-        if self.job && self.changes == 0 && self.running == 0 && self.transactions == 0 {
-            return (
-                "Stop the export?".into(),
-                "It is not complete, so there will be no file.",
-                "Stop",
-            );
+        if let Some(work) = self.job
+            && self.changes == 0
+            && self.running == 0
+            && self.transactions == 0
+        {
+            return match work {
+                Work::Export => (
+                    "Stop the export?".into(),
+                    "It is not complete, so there will be no file.",
+                    "Stop",
+                ),
+                Work::Import => ("Stop the import?".into(), "It is not complete.", "Stop"),
+            };
         }
         if self.changes == 0 && self.running > 0 {
             return (
@@ -192,6 +205,13 @@ pub fn rows(count: u64) -> String {
     match count {
         1 => "1 row".into(),
         count => format!("{} rows", thousands(count)),
+    }
+}
+
+pub fn statements(count: u64) -> String {
+    match count {
+        1 => "1 statement".into(),
+        count => format!("{} statements", thousands(count)),
     }
 }
 

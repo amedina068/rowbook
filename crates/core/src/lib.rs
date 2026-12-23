@@ -8,6 +8,7 @@ pub mod error;
 pub mod export;
 pub mod filter;
 pub mod history;
+pub mod import;
 pub mod mcp;
 pub mod queries;
 pub mod secrets;
