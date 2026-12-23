@@ -80,8 +80,10 @@ impl Drop for Running<'_> {
 /// Opens a connection. An error in the address or in the password comes back immediately.
 pub async fn connect(config: &ConnectionConfig, password: Option<&str>) -> Result<Arc<Connection>> {
     let connection = Connection::closed(config, password);
-    connection.session().await?;
-    Ok(connection)
+    match connection.session().await {
+        Err(Error::Open(error)) => Err(*error),
+        result => result.map(|_| connection),
+    }
 }
 
 impl Connection {
@@ -123,7 +125,14 @@ impl Connection {
         if let Some(session) = &*session {
             return Ok(session.clone());
         }
-        let opened = open(&self.config, self.password.as_deref()).await?;
+        let opened = open(&self.config, self.password.as_deref()).await;
+        let opened = opened.map_err(|error| {
+            Error::Open(Box::new(match error {
+                // There was no connection before, so the server was not lost.
+                Error::ConnectionLost => Error::Unreachable,
+                error => error,
+            }))
+        })?;
         *session = Some(opened.clone());
         Ok(opened)
     }

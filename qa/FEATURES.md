@@ -22,12 +22,14 @@ On Linux, use `Ctrl` where this file says `⌘`. The demo database is a shop wit
 2. Scroll down in `orders`. More rows load.
 3. Select a column header. The rows change their order.
 4. Open `empty_table`. The app says that the table is empty.
+5. Press `⌘⇧F`, type a part of a name, and press `↓` and `↵`. The table opens.
 
 ## F-04 Filter
 
-1. Press `⌘F`. Select a column and an operator, and type a value. Press `↵`.
-2. Add a second filter. Remove both.
-3. Right-click a cell. Select **Show only this value**.
+1. Press `⌘F`, type a word, and press `↵`. The rows with this word in any column appear.
+2. Select a column and an operator, and type a value. Press `↵`.
+3. Add a second filter. Remove both.
+4. Right-click a cell. Select **Show only this value**.
 
 ## F-05 Change data
 
@@ -43,6 +45,7 @@ On Linux, use `Ctrl` where this file says `⌘`. The demo database is a shop wit
 2. Move to a different cell. The panel shows its value.
 3. Change the text in the panel, then select a different cell. The change waits for **Save…**.
 4. Press `Esc` while you type in the panel. The old value returns.
+5. Press `↵` while you type in the panel. The text stays, and the table has the focus. `⇧↵` adds a line.
 
 ## F-07 Rows
 
@@ -61,7 +64,8 @@ On Linux, use `Ctrl` where this file says `⌘`. The demo database is a shop wit
 2. Press `⌘↵`. The result appears.
 3. Type `delete from logs` and run it. The app warns, because there is no `WHERE`.
 4. Write two statements with `;`. Press `⌘⇧↵`. Both results appear.
-5. Leave the query and return. The text is there. Its first line is its name in the list.
+5. Run a slow query. The list shows that it runs. Cancel it. The result says **Stopped**.
+6. Leave the query and return. The text is there. Its first line is its name in the list.
 
 ## F-10 Commands
 

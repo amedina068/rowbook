@@ -74,9 +74,10 @@ A read-only session cannot stop each function that a server offers. For importan
 | `⌘P` | Open a table, or run a command |
 | `⌘T` | New query |
 | `⌘↵` / `⌘⇧↵` | Run the statement at the cursor / all statements |
-| `⌘F` | Filter |
+| `⌘F` | Filter. The first filter searches in all columns. |
+| `⌘⇧F` | Search the list of tables and queries. `↓` and `↵` open a result. |
 | `↵` | Edit the cell |
-| `Space` | Show the full value |
+| `Space` | Show the full value. In this panel, `↵` keeps the text and `⇧↵` adds a line. |
 | `⌘↵` in a table | Go to the row that a foreign key names |
 | `⇧↑` / `⇧↓` | Select more rows |
 | `⌘C` | Copy the cell or the rows |

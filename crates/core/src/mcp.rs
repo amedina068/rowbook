@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     Connection, ConnectionConfig, ConnectionStore, Dialect, Error, ResultSet, SafeMode, SavedQuery,
-    TableRef, config::Decision, secrets, sql,
+    config::Decision, secrets, sql,
 };
 
 const MODERN: &str = "2026-07-28";
@@ -35,6 +35,7 @@ const MAX_CELL_CHARS: usize = 2000;
 const MAX_ANSWER_CHARS: usize = 100_000;
 const MAX_TABLES: usize = 500;
 const MAX_SUGGESTION_CHARS: usize = 100_000;
+const MAX_SPACE: usize = 100;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 const INSTRUCTIONS: &str = "Tablero gives read-only access to the databases that the user shared. \
@@ -100,7 +101,23 @@ fn arguments<T: serde::de::DeserializeOwned>(arguments: Json) -> Result<T, Strin
 }
 
 fn text(error: Error) -> String {
-    error.to_string()
+    match error {
+        // The server puts the user name and the address in this error.
+        Error::Open(_) => "Tablero cannot open this connection. Ask the user to open it in \
+                           Tablero, which shows the reason."
+            .into(),
+        error => error.to_string(),
+    }
+}
+
+/// The name that an agent sees. `title` can be the host.
+fn agent_name(connection: &ConnectionConfig) -> String {
+    let has_name = !connection.name.trim().is_empty() || !connection.database.is_empty();
+    if has_name {
+        connection.title()
+    } else {
+        format!("{} server", connection.dialect.label())
+    }
 }
 
 impl Server {
@@ -146,6 +163,10 @@ impl Server {
         });
         while let Some(message) = requests.recv().await {
             let answer = match message {
+                Ok(message) if !message.is_object() => Some(json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": -32600, "message": "Send one JSON object on each line." },
+                })),
                 Ok(message) => self.answer(message, cancelled.clone()).await,
                 Err(_) => Some(json!({
                     "jsonrpc": "2.0",
@@ -325,7 +346,9 @@ impl Server {
         let mut found: Vec<_> = self
             .shared()?
             .into_iter()
-            .filter(|connection| connection.id.to_string() == name || connection.title() == name)
+            .filter(|connection| {
+                connection.id.to_string() == name || agent_name(connection) == name
+            })
             .collect();
         match (found.pop(), found.is_empty()) {
             (Some(connection), true) => Ok(connection),
@@ -374,7 +397,7 @@ impl Server {
         let list = shared.iter().map(|connection| {
             json!({
                 "id": connection.id,
-                "name": connection.title(),
+                "name": agent_name(connection),
                 "database": connection.dialect.label(),
             })
         });
@@ -402,30 +425,25 @@ impl Server {
     async fn describe_table(&mut self, input: Json) -> Result<Json, String> {
         let input: DescribeTable = arguments(input)?;
         let session = self.session(&input.connection)?;
-        let table = match input.schema {
-            Some(schema) => TableRef::new(Some(&schema), &input.table),
-            // Without a schema, the name must be clear.
-            None => {
-                let objects = session.objects().await.map_err(text)?;
-                let mut same = objects
-                    .into_iter()
-                    .filter(|object| object.table.name == input.table);
-                match (same.next(), same.next()) {
-                    (Some(object), None) => object.table,
-                    (Some(_), Some(_)) => {
-                        return Err(format!(
-                            "More than one schema has the table {}. Give the schema.",
-                            input.table
-                        ));
-                    }
-                    (None, _) => return Err(format!("There is no table {}.", input.table)),
-                }
+        let objects = session.objects().await.map_err(text)?;
+        let mut same = objects
+            .into_iter()
+            .map(|object| object.table)
+            .filter(|table| {
+                table.name == input.table
+                    && (input.schema.is_none() || table.schema == input.schema)
+            });
+        let table = match (same.next(), same.next()) {
+            (Some(table), None) => table,
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "More than one schema has the table {}. Give the schema.",
+                    input.table
+                ));
             }
+            (None, _) => return Err(format!("There is no table {}.", input.table)),
         };
         let columns = session.columns(&table).await.map_err(text)?;
-        if columns.is_empty() {
-            return Err(format!("There is no table {}.", input.table));
-        }
         let keys = session.foreign_keys(&table).await.map_err(text)?;
         let columns = columns.iter().map(|column| {
             json!({
@@ -486,6 +504,13 @@ impl Server {
         let sql = input.sql.replace("\r\n", "\n");
         if sql.chars().any(is_misleading) {
             return Err("Remove the control characters from the SQL.".into());
+        }
+        // A large space can move a statement out of the view of the user.
+        if sql
+            .split(|c: char| !c.is_whitespace())
+            .any(|space| space.len() > MAX_SPACE)
+        {
+            return Err("Remove the long spaces and the empty lines from the SQL.".into());
         }
         let title: String = input
             .title
@@ -723,9 +748,11 @@ mod tests {
                 json!({ "method": "notifications/initialized" }),
                 json!({ "id": "a", "method": "tools/list" }),
                 json!({ "id": 2, "method": "nothing" }),
+                json!([]),
             ])
             .await;
-        assert_eq!(answers.len(), 3);
+        assert_eq!(answers.len(), 4);
+        assert_eq!(answers[3]["error"]["code"], -32600);
         assert_eq!(answers[0]["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(answers[0]["result"]["resultType"], Json::Null);
         assert_eq!(answers[1]["id"], "a");
@@ -765,6 +792,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_agent_does_not_see_the_address_or_the_user() {
+        let client = Client::new();
+        let secret = ConnectionConfig {
+            host: "secret.invalid".into(),
+            user: "secret_user".into(),
+            agent_access: true,
+            ..ConnectionConfig::new(Dialect::MySql)
+        };
+        let missing = ConnectionConfig {
+            name: "Missing".into(),
+            database: "/secret/shop.db".into(),
+            agent_access: true,
+            ..ConnectionConfig::new(Dialect::Sqlite)
+        };
+        client.store.save(&[secret, missing]).unwrap();
+        let (text, _) = client.call("list_connections", json!({})).await;
+        assert!(
+            text.contains("MySQL server") && !text.contains("secret"),
+            "{text}"
+        );
+        let input = json!({ "connection": "Missing" });
+        let (text, is_error) = client.call("list_tables", input).await;
+        assert!(is_error && !text.contains("secret"), "{text}");
+    }
+
+    #[tokio::test]
     async fn an_agent_reads_tables_and_rows() {
         let client = Client::new();
         let shop = json!({ "connection": "Shop" });
@@ -776,6 +829,9 @@ mod tests {
         let table: Json = serde_json::from_str(&text).unwrap();
         assert_eq!(table["columns"][0]["primary_key"], true);
         assert_eq!(table["foreign_keys"][0]["references"]["table"], "people");
+
+        let wrong = json!({ "connection": "Shop", "schema": "other", "table": "visits" });
+        assert!(client.call("describe_table", wrong).await.1);
 
         let sql = "select * from people order by id desc";
         let query = json!({ "connection": "Shop", "sql": sql, "max_rows": 2 });
@@ -826,6 +882,8 @@ mod tests {
         assert!(suggest("x", "select 1 \u{202e} --").await.1);
         assert!(suggest("x", "-- safe\rdrop table people").await.1);
         assert!(suggest("x", "  ").await.1);
+        let hidden = format!("select 1;{}delete from people", "\n".repeat(200));
+        assert!(suggest("x", &hidden).await.1);
 
         let count = json!({ "connection": "Shop", "sql": "select count(*) from people" });
         assert!(client.call("run_query", count).await.0.contains("\"3\""));

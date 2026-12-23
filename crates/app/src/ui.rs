@@ -13,6 +13,16 @@ pub fn color_mark(config: &ConnectionConfig, cx: &App) -> Option<Div> {
     Some(div().size_2().flex_shrink_0().rounded_full().bg(color))
 }
 
+/// One line of text that ends with "…" if the space is too small.
+pub fn short_text(text: impl Into<SharedString>) -> Div {
+    div()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .child(text.into())
+}
+
 /// The bar at the top of the content: what is open on the left, and what the user can do on the
 /// right. It also moves the window.
 pub fn content_bar(
@@ -31,30 +41,30 @@ pub fn content_bar(
             .bg(theme.background)
             .border_color(theme.border.opacity(0.6))
             .child(
-                h_flex()
-                    .size_full()
-                    .gap_3()
-                    .pr_3()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .font_semibold()
-                            .child(title),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .flex_shrink_0()
-                            .gap_2()
-                            .whitespace_nowrap()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(details),
-                    )
-                    .child(h_flex().flex_shrink_0().gap_1().child(actions)),
+                div().relative().flex_1().h_full().child(
+                    h_flex()
+                        // An absolute element has no width of its own for the layout. Without this, a
+                        // long title pushes the window buttons out.
+                        .absolute()
+                        .inset_0()
+                        .overflow_hidden()
+                        .gap_3()
+                        .pr_3()
+                        .child(short_text(title).font_semibold())
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                // In a small window, the buttons stay visible and this text ends.
+                                .min_w_0()
+                                .overflow_hidden()
+                                .gap_2()
+                                .whitespace_nowrap()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(details),
+                        )
+                        .child(h_flex().flex_shrink_0().gap_1().child(actions)),
+                ),
             ),
     )
 }

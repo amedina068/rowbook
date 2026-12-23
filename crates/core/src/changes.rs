@@ -75,6 +75,10 @@ impl ChangeSet {
     }
 
     /// The number of rows that the commit changes.
+    pub fn delete_count(&self) -> usize {
+        self.state.deletes.len()
+    }
+
     pub fn len(&self) -> usize {
         let updates = self.state.updates.keys();
         updates

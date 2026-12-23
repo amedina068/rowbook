@@ -93,4 +93,5 @@ crates/app    GPUI interface. It contains no SQL.
 
 - [ ] Table structure: view first, then edit
 - [ ] Import CSV
+- [ ] From a row, show the rows of other tables that point to it, for example the orders of a customer
 - [ ] More databases: DuckDB, Redis, SQL Server

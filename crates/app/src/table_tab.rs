@@ -24,7 +24,7 @@ use tablero_core::{
     ObjectKind, ResultSet, SafeMode, Sort, TableQuery, TableRef, Value,
 };
 
-use filters::FilterRow;
+use filters::{FilterRow, Target};
 use value_panel::ValuePanel;
 
 use crate::{
@@ -76,12 +76,16 @@ pub struct TableTab {
     foreign_keys: Option<Vec<ForeignKey>>,
     /// The first row of a range. The other end is the selected row.
     anchor: usize,
+    /// The column of the last selected cell.
+    column: usize,
     total: Option<u64>,
     counting: bool,
     loading: bool,
     saving: bool,
     error: Option<SharedString>,
     load: Option<Task<()>>,
+    /// The number of the newest load. An older one must not show its rows.
+    turn: usize,
     more: Option<Task<()>>,
     /// A count of a large table is slow, so it has its own session.
     count: Option<(Arc<Connection>, Task<()>)>,
@@ -113,10 +117,16 @@ impl TableTab {
                     TableEvent::DoubleClickedCell(row, column) => {
                         this.edit(*row, *column, window, cx);
                     }
-                    TableEvent::SelectCell(row, _) => {
-                        this.anchor = *row;
+                    TableEvent::SelectCell(row, column) => {
+                        (this.anchor, this.column) = (*row, *column);
                         this.keep_panel(window, cx);
                         this.update_panel(window, cx);
+                    }
+                    // One row is not a range. A cell lets the arrow keys go to each column.
+                    TableEvent::SelectRow(row)
+                        if this.grid.read(cx).selected_row_count(cx) == 1 =>
+                    {
+                        this.select_cell(*row, this.column, cx);
                     }
                     TableEvent::SelectRow(_) | TableEvent::ClearSelection => {
                         this.keep_panel(window, cx);
@@ -145,12 +155,14 @@ impl TableTab {
             panel: None,
             foreign_keys: None,
             anchor: 0,
+            column: 0,
             total: None,
             counting: false,
             loading: false,
             saving: false,
             error: None,
             load: None,
+            turn: 0,
             more: None,
             count: None,
             editor_events: None,
@@ -162,6 +174,11 @@ impl TableTab {
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         self.grid.focus_handle(cx).focus(window, cx);
+    }
+
+    fn select_cell(&self, row: usize, column: usize, cx: &mut Context<Self>) {
+        self.grid
+            .update(cx, |grid, cx| grid.set_selected_cell(row, column, cx));
     }
 
     pub fn change_count(&self, cx: &App) -> usize {
@@ -246,20 +263,32 @@ impl TableTab {
 
     /// Reads the rows again from the first one. The grid keeps its position.
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.loading {
-            self.stop_load();
-        }
+        // The server must stop the old load before the new one starts. If not, the stop can hit the
+        // new one, because both use the same session.
+        let old = self.load.take().filter(|_| self.loading);
+        self.turn += 1;
+        let turn = self.turn;
         self.loading = true;
         self.error = None;
         self.more = None;
         cx.notify();
         let shown = self.grid.read(cx).delegate().rows.len();
         let limit = shown.clamp(PAGE, MAX_RELOAD);
-        let work = self.fetch(0, None, limit);
-        // A new load replaces the old one, so an old answer cannot replace a new one.
+        let session = self.session.browse.clone();
         self.load = Some(cx.spawn_in(window, async move |this, cx| {
+            if let Some(old) = old {
+                _ = runtime::run(async move { session.cancel().await }).await;
+                old.await;
+            }
+            let Ok(work) = this.update(cx, |this, _| this.fetch(0, None, limit)) else {
+                return;
+            };
             let result = work.await;
             _ = this.update_in(cx, |this, window, cx| {
+                // A newer load replaces this one.
+                if this.turn != turn {
+                    return;
+                }
                 this.loading = false;
                 if std::mem::take(&mut this.saving) {
                     // The database has these changes now. If the reload failed, a second save must
@@ -312,6 +341,11 @@ impl TableTab {
             grid.refresh(cx);
         });
         drop(catalog);
+        // The keyboard needs a cell to start from.
+        let grid = self.grid.read(cx);
+        if matches!(grid.selection(), TableSelection::None) && !grid.delegate().rows.is_empty() {
+            self.select_cell(0, 0, cx);
+        }
         self.update_panel(window, cx);
     }
 
@@ -428,7 +462,7 @@ impl TableTab {
                     _ => FilterOp::Equal,
                 };
                 self.guard(window, cx, move |this, window, cx| {
-                    this.add_filter(Some(name), op, Some(value), window, cx);
+                    this.add_filter(Target::Column(name), op, Some(value), window, cx);
                     this.apply_filters(window, cx);
                 });
             }
@@ -445,6 +479,15 @@ impl TableTab {
             this.query.sort = sort;
             this.scroll_to_top(cx);
             this.reload(window, cx);
+        });
+    }
+
+    /// Does the same work as a click on the header of the selected column.
+    fn sort_column(&mut self, _: &SortColumn, window: &mut Window, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| {
+            if let TableSelection::Cell(_, column) = grid.selection() {
+                grid.delegate_mut().sort_next(column, window, cx);
+            }
         });
     }
 
@@ -478,6 +521,7 @@ impl TableTab {
             cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
                 InputEvent::PressEnter { .. } | InputEvent::Blur => {
                     this.finish_edit(true, window, cx);
+                    this.update_panel(window, cx);
                 }
                 _ => {}
             }),
@@ -567,7 +611,8 @@ impl TableTab {
     fn edit_selected(&mut self, _: &EditCell, window: &mut Window, cx: &mut Context<Self>) {
         // The text field also sends its Enter key to this action.
         if self.grid.read(cx).delegate().editor.is_some() {
-            return self.finish_edit(true, window, cx);
+            self.finish_edit(true, window, cx);
+            return self.update_panel(window, cx);
         }
         if let Some((row, column)) = self.selected_cell(cx) {
             self.edit(row, column, window, cx);
@@ -668,6 +713,8 @@ impl TableTab {
         self.finish_edit(false, window, cx);
         // One undo restores all the changes, so this command needs no confirmation.
         self.change_grid(cx, |grid| grid.changes.discard());
+        // An error of the save is about these changes.
+        self.error = None;
         self.update_panel(window, cx);
         self.focus(window, cx);
     }
@@ -678,7 +725,7 @@ impl TableTab {
         if !self.is_idle() || grid.changes.is_empty() {
             return;
         }
-        let count = grid.changes.len();
+        let (count, deletes) = (grid.changes.len(), grid.changes.delete_count());
         let dialect = self.session.browse.dialect();
         let table = &self.object.table;
         let statements = grid
@@ -692,7 +739,11 @@ impl TableTab {
         let review = Review {
             title: format!("Save {} to {}?", dialogs::changes(count), table.name),
             connection: self.session.config.clone(),
-            warning: None,
+            warning: match deletes {
+                0 => None,
+                1 => Some("This deletes 1 row.".into()),
+                count => Some(format!("This deletes {count} rows.").into()),
+            },
             statements: format!("{};", statements.join(";\n")),
             button: "Save",
         };
@@ -748,12 +799,6 @@ impl TableTab {
         if let Some((session, _)) = self.count.take() {
             drop(runtime::run(async move { session.cancel().await }));
         }
-    }
-
-    /// Stops the server, so a slow filter does not block the next one.
-    fn stop_load(&self) {
-        let session = self.session.browse.clone();
-        drop(runtime::run(async move { session.cancel().await }));
     }
 
     fn count_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -992,6 +1037,7 @@ impl Render for TableTab {
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(Self::toggle_filters))
+            .on_action(cx.listener(Self::sort_column))
             .on_action(cx.listener(Self::cancel_edit))
             .on_action(cx.listener(Self::toggle_panel))
             .on_action(cx.listener(Self::set_null))

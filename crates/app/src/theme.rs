@@ -63,7 +63,7 @@ fn paint(cx: &mut App) {
         theme.button_primary_hover = hover;
         theme.button_primary_active = active;
         theme.button_primary_foreground = text;
-        theme.ring = accent.opacity(0.6);
+        theme.ring = accent;
         theme.table_active_border = accent;
         theme.table_active = accent.opacity(0.10);
         theme.sidebar_accent = accent.opacity(if theme.is_dark() { 0.24 } else { 0.14 });
@@ -76,6 +76,8 @@ fn paint(cx: &mut App) {
             theme.popover = gray(0.16);
         } else {
             theme.sidebar = hsla(0.5, 0.08, 0.965, 1.);
+            // The default border of a text field is almost invisible on white.
+            theme.input = hsla(0.5, 0.03, 0.78, 1.);
         }
         theme.table_head = theme.background;
         theme.table_row_border = theme.border.opacity(0.5);

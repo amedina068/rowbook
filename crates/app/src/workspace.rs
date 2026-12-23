@@ -17,6 +17,7 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
     resizable::{h_resizable, resizable_panel},
+    spinner::Spinner,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -31,7 +32,7 @@ use crate::{
     query_tab::{QueryTab, SqlChanged},
     runtime,
     table_tab::{OpenRow, SAVING, TableTab},
-    ui::{BAR_HEIGHT, color_mark, content_bar},
+    ui::{BAR_HEIGHT, color_mark, content_bar, short_text},
     welcome::Session,
 };
 
@@ -48,6 +49,7 @@ enum Item {
     Query(String),
 }
 
+#[derive(Clone)]
 enum SidebarRow {
     Title(SharedString),
     Query { id: String, title: SharedString },
@@ -61,9 +63,12 @@ pub struct Workspace {
     queries: Vec<SavedQuery>,
     rows: Rc<Vec<SidebarRow>>,
     search: Entity<InputState>,
+    /// The row that the arrow keys selected while the search has the focus.
+    marked: Option<usize>,
+    list: UniformListScrollHandle,
     /// Each item keeps its state, so the user can go to another item and come back.
     tables: HashMap<TableRef, (Entity<TableTab>, [Subscription; 2])>,
-    editors: HashMap<String, (Entity<QueryTab>, Subscription)>,
+    editors: HashMap<String, (Entity<QueryTab>, [Subscription; 2])>,
     active: Option<Item>,
     previous: Option<Item>,
     load_error: Option<SharedString>,
@@ -84,10 +89,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search tables and queries"));
         let events = cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
             InputEvent::Change => this.update_rows(cx),
-            InputEvent::PressEnter { .. } => this.open_first(window, cx),
+            InputEvent::PressEnter { .. } => this.open_marked(window, cx),
+            InputEvent::Blur => {
+                this.marked = None;
+                cx.notify();
+            }
             _ => {}
         });
         let quit = cx.on_app_quit(|this, _| {
@@ -111,6 +121,8 @@ impl Workspace {
             queries,
             rows: Rc::default(),
             search,
+            marked: None,
+            list: UniformListScrollHandle::new(),
             tables: HashMap::new(),
             editors: HashMap::new(),
             active: None,
@@ -126,6 +138,9 @@ impl Workspace {
         };
         workspace.focus.focus(window, cx);
         workspace.load_objects(window, cx);
+        if workspace.session.config.agent_access {
+            workspace.watch_queries(cx);
+        }
         workspace
     }
 
@@ -153,6 +168,7 @@ impl Workspace {
     }
 
     fn load_objects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_new_queries(cx);
         let driver = self.session.browse.clone();
         let work = runtime::run(async move { driver.objects().await });
         self.task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -212,6 +228,7 @@ impl Workspace {
             rows.push(SidebarRow::Object(object.clone()));
         }
         self.rows = Rc::new(rows);
+        self.marked = None;
         cx.notify();
     }
 
@@ -318,7 +335,9 @@ impl Workspace {
                 let SqlChanged(sql) = event;
                 this.save_query(&changed, sql, window, cx);
             });
-            self.editors.insert(id.clone(), (tab, events));
+            // The sidebar shows if the query runs or has an open transaction.
+            let status = cx.observe(&tab, |_, _, cx| cx.notify());
+            self.editors.insert(id.clone(), (tab, [events, status]));
         }
         self.show(Item::Query(id), window, cx);
     }
@@ -357,6 +376,23 @@ impl Workspace {
         if !is_same || !self.search.read(cx).value().is_empty() {
             self.update_rows(cx);
         }
+    }
+
+    /// The agent can be in a window next to this one, so do not wait for an activation.
+    fn watch_queries(&self, cx: &mut Context<Self>) {
+        const INTERVAL: Duration = Duration::from_secs(3);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(INTERVAL).await;
+                if this
+                    .update(cx, |this, cx| this.load_new_queries(cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     /// An agent can add a query while the user works in a different program.
@@ -449,15 +485,36 @@ impl Workspace {
         });
     }
 
-    fn open_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rows = self.rows.clone();
-        for row in rows.iter() {
-            match row {
-                SidebarRow::Title(_) => {}
-                SidebarRow::Query { id, .. } => return self.open_query(id.clone(), window, cx),
-                SidebarRow::Object(object) => return self.open_table(object.clone(), window, cx),
-            }
+    /// Opens the row of the arrow keys, or the first row.
+    fn open_marked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.marked.or_else(|| self.next_row(None, true));
+        match index.and_then(|index| self.rows.get(index)).cloned() {
+            Some(SidebarRow::Query { id, .. }) => self.open_query(id, window, cx),
+            Some(SidebarRow::Object(object)) => self.open_table(object, window, cx),
+            Some(SidebarRow::Title(_)) | None => {}
         }
+    }
+
+    /// The next row that is not a title.
+    fn next_row(&self, from: Option<usize>, down: bool) -> Option<usize> {
+        let is_item = |index: &usize| !matches!(self.rows[*index], SidebarRow::Title(_));
+        match (from, down) {
+            (None, _) => (0..self.rows.len()).find(is_item),
+            (Some(from), true) => (from + 1..self.rows.len()).find(is_item),
+            (Some(from), false) => (0..from).rev().find(is_item),
+        }
+    }
+
+    fn move_mark(&mut self, down: bool, cx: &mut Context<Self>) {
+        self.marked = self.next_row(self.marked, down).or(self.marked);
+        if let Some(index) = self.marked {
+            self.list.scroll_to_item(index, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    fn focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |input, cx| input.focus(window, cx));
     }
 
     fn go_back(&mut self, _: &GoBack, window: &mut Window, cx: &mut Context<Self>) {
@@ -635,7 +692,17 @@ impl Workspace {
                 .tables
                 .get(table)
                 .is_some_and(|(tab, _)| tab.read(cx).change_count(cx) > 0),
-            Item::Query(_) => false,
+            Item::Query(id) => self
+                .editors
+                .get(id)
+                .is_some_and(|(tab, _)| tab.read(cx).in_transaction()),
+        };
+        let runs = match &item {
+            Item::Query(id) => self
+                .editors
+                .get(id)
+                .is_some_and(|(tab, _)| !tab.read(cx).is_idle()),
+            Item::Table(_) => false,
         };
         let object = match row {
             SidebarRow::Object(object) => Some(object.clone()),
@@ -648,6 +715,12 @@ impl Workspace {
             .aria_label(name.clone())
             .rounded(theme.radius)
             .cursor_pointer()
+            .border_1()
+            .border_color(if self.marked == Some(index) {
+                theme.primary
+            } else {
+                transparent_black()
+            })
             .when(is_active, |this| {
                 this.bg(theme.sidebar_accent).font_medium()
             })
@@ -680,7 +753,8 @@ impl Workspace {
                     .text_ellipsis()
                     .child(name),
             )
-            .when(changed, |this| {
+            .when(runs, |this| this.child(Spinner::new().xsmall()))
+            .when(changed && !runs, |this| {
                 this.child(
                     div()
                         .size_2()
@@ -720,11 +794,27 @@ impl Workspace {
             .ghost()
             .small()
             .icon(icon)
-            .label(self.session.config.title())
+            .accessibility_label(self.session.config.title())
+            .tooltip(self.session.config.title())
+            .min_w_0()
+            .child(short_text(self.session.config.title()))
             .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
                 let (reload, disconnect) = (this.clone(), this.clone());
+                let commands = this.clone();
                 menu.label(version.clone())
                     .when(read_only, |menu| menu.label("Read-only"))
+                    .item(
+                        PopupMenuItem::new("All commands…").on_click(move |_, window, cx| {
+                            commands.update(cx, |this, cx| {
+                                this.open_palette(&OpenPalette, window, cx);
+                            });
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Switch light and dark")
+                            .on_click(|_, _, cx| crate::theme::toggle(cx)),
+                    )
+                    .separator()
                     .item(
                         PopupMenuItem::new("Reload tables").on_click(move |_, window, cx| {
                             reload.update(cx, |this, cx| this.load_objects(window, cx));
@@ -759,6 +849,9 @@ impl Workspace {
             .tooltip_with_action("New query", &NewQuery, Some("Workspace"))
             .on_click(cx.listener(|this, _, window, cx| this.new_query(&NewQuery, window, cx)));
         v_flex()
+            .key_context("Sidebar")
+            .on_action(cx.listener(|this, _: &SidebarUp, _, cx| this.move_mark(false, cx)))
+            .on_action(cx.listener(|this, _: &SidebarDown, _, cx| this.move_mark(true, cx)))
             .size_full()
             .bg(theme.sidebar)
             .text_color(theme.sidebar_foreground)
@@ -805,6 +898,7 @@ impl Workspace {
                     self.rows.len(),
                     cx.processor(Self::render_sidebar_rows),
                 )
+                .track_scroll(&self.list)
                 .flex_1()
                 .px_2()
                 .pb_2(),
@@ -885,6 +979,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_query))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::disconnect))
+            .on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(|this, _: &DeleteQuery, window, cx| {
                 if let Some(Item::Query(id)) = this.active.clone() {
                     this.confirm_delete_query(id, window, cx);

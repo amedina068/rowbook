@@ -117,9 +117,22 @@ impl Catalog {
         })
     }
 
+    /// `true` if the next word can be an alias, for example after `FROM users`.
+    fn names_alias(&self, head: &str) -> bool {
+        let last = head.trim_end().rsplit(|c| !is_word(c)).next().unwrap_or("");
+        head.ends_with(char::is_whitespace)
+            && (last.eq_ignore_ascii_case("as") || !self.mentioned(last).is_empty())
+    }
+
     fn suggest(&self, text: &str, before: &str) -> Vec<Suggestion> {
+        const MIN_KEYWORD: usize = 3;
         let head = before.trim_end_matches(is_word);
         let prefix = before[head.len()..].to_lowercase();
+        // Enter accepts a suggestion, so a suggestion here replaces the alias of the user.
+        let is_alias = self.names_alias(head);
+        if is_alias && prefix.len() < MIN_KEYWORD {
+            return Vec::new();
+        }
         let columns = |table: &TableRef| {
             let columns = self.columns.get(table).into_iter().flatten();
             columns.map(|column| Suggestion {
@@ -141,8 +154,10 @@ impl Catalog {
             };
             found.extend(self.objects.iter().filter(in_schema).map(table_suggestion));
         } else if !prefix.is_empty() {
-            found.extend(self.mentioned(text).iter().flat_map(columns));
-            found.extend(self.objects.iter().map(table_suggestion));
+            if !is_alias {
+                found.extend(self.mentioned(text).iter().flat_map(columns));
+                found.extend(self.objects.iter().map(table_suggestion));
+            }
             found.extend(KEYWORDS.iter().map(|keyword| Suggestion {
                 label: keyword.to_string(),
                 detail: None,
@@ -303,6 +318,9 @@ mod tests {
         assert!(labels("select ema| from users").contains(&"email".into()));
         assert!(!labels("select ema| from orders").contains(&"email".into()));
         assert_eq!(labels("sel|"), ["SELECT"]);
+        assert!(labels("select * from orders o|").is_empty());
+        assert!(labels("select total as o|").is_empty());
+        assert_eq!(labels("select * from orders wher|"), ["WHERE"]);
         assert!(labels("select |").is_empty());
     }
 }
