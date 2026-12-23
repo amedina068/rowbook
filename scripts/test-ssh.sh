@@ -11,7 +11,7 @@ clean() {
     rm -r "$directory"
 }
 trap clean EXIT
-port=${TABLERO_TEST_SSH_PORT:-52222}
+port=${ROWBOOK_TEST_SSH_PORT:-52222}
 
 ssh-keygen -q -t ed25519 -N '' -f "$directory/host"
 ssh-keygen -q -t ed25519 -N '' -f "$directory/user"
@@ -30,7 +30,7 @@ StrictModes no
 PidFile none
 CONF
 cat >"$directory/client.conf" <<CONF
-Host tablero-test
+Host rowbook-test
     HostName 127.0.0.1
     Port $port
     IdentityFile $directory/user
@@ -49,5 +49,5 @@ server=$!
 sleep 1
 kill -0 "$server" 2>/dev/null || { cat "$directory/log" >&2; exit 1; }
 
-TABLERO_TEST_SSH=tablero-test PATH="$directory/bin:$PATH" \
-    cargo test -p tablero-core --test drivers ssh_tunnel -- --nocapture
+ROWBOOK_TEST_SSH=rowbook-test PATH="$directory/bin:$PATH" \
+    cargo test -p rowbook-core --test drivers ssh_tunnel -- --nocapture

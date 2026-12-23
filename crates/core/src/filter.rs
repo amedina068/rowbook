@@ -332,6 +332,7 @@ mod tests {
             nullable: primary_key.is_none(),
             default: None,
             primary_key,
+            generated: false,
         }
     }
 

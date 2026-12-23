@@ -8,7 +8,7 @@ edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-tablero-core = { path = "crates/core" }
+rowbook-core = { path = "crates/core" }
 
 [profile.dev]
 debug = "line-tables-only"

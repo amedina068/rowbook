@@ -21,11 +21,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tablero_core::{
-    Connection, Dialect, Error, ResultSet, SafeMode,
+use rowbook_core::{
+    Connection, ConnectionConfig, Dialect, Error, ResultSet, SafeMode,
     config::Decision,
     queries::title,
-    sql::{split, statement_at},
+    sql::{self, split, statement_at},
 };
 
 use crate::{
@@ -60,6 +60,11 @@ struct Finished {
     elapsed: Duration,
 }
 
+/// A statement changed the tables of the database.
+pub struct TablesChanged;
+
+impl EventEmitter<TablesChanged> for QueryTab {}
+
 /// The user changed the SQL.
 pub struct SqlChanged(pub String);
 
@@ -81,6 +86,9 @@ pub struct QueryTab {
     selected: usize,
     /// The number of statements that are complete, and the number of all statements.
     progress: Option<(usize, usize)>,
+    started: Instant,
+    /// Shows the time while a query runs.
+    clock: Option<Task<()>>,
     /// The user stopped the script, so its next statement must not start.
     stopped: bool,
     run: Option<Task<()>>,
@@ -127,6 +135,8 @@ impl QueryTab {
             results: Vec::new(),
             selected: 0,
             progress: None,
+            started: Instant::now(),
+            clock: None,
             stopped: false,
             run: None,
             columns: None,
@@ -195,6 +205,12 @@ impl QueryTab {
         }));
     }
 
+    /// The database that `USE` opened, if it is not the one in the sidebar.
+    pub fn other_database(&self) -> Option<String> {
+        let database = self.connection.database();
+        (database != self.session.config.database).then_some(database)
+    }
+
     fn dialect(&self) -> Dialect {
         self.session.config.dialect
     }
@@ -235,7 +251,13 @@ impl QueryTab {
             SafeMode::Off if is_from_agent(text) => SafeMode::ConfirmWrites,
             mode => mode,
         };
-        match mode.decide(&parts, self.dialect()) {
+        let mut decision = mode.decide(&parts, self.dialect());
+        // `SELECT archive()` looks like a read, but the function can change data.
+        let calls_function = |sql: &&str| !sql::can_stop_early(sql, self.dialect());
+        if decision == Decision::Run && is_from_agent(text) && parts.iter().any(calls_function) {
+            decision = Decision::Confirm { no_where: false };
+        }
+        match decision {
             Decision::Run => self.execute(statements, window, cx),
             Decision::Refuse => {
                 let message =
@@ -257,7 +279,10 @@ impl QueryTab {
                 let this = cx.entity();
                 let review = Review {
                     title,
-                    connection: self.session.config.clone(),
+                    connection: ConnectionConfig {
+                        database: self.connection.database(),
+                        ..self.session.config.clone()
+                    },
                     warning,
                     statements: format!("{};", statements.join(";\n\n")),
                     button: "Run",
@@ -276,12 +301,23 @@ impl QueryTab {
         self.selected = 0;
         self.stopped = false;
         self.progress = Some((0, total));
+        self.started = Instant::now();
+        self.clock = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let second = Duration::from_secs(1);
+                cx.background_executor().timer(second).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
         cx.notify();
         let driver = self.connection.clone();
         self.run = Some(cx.spawn_in(window, async move |this, cx| {
             for (index, statement) in statements.into_iter().enumerate() {
                 let driver = driver.clone();
                 let started = Instant::now();
+                let changes_tables = sql::changes_tables(&statement, driver.dialect());
                 let result =
                     runtime::run(async move { driver.query(&statement, MAX_ROWS).await }).await;
                 let elapsed = started.elapsed();
@@ -301,6 +337,9 @@ impl QueryTab {
                             Output::Error(text.into())
                         }
                     };
+                    if changes_tables && !failed {
+                        cx.emit(TablesChanged);
+                    }
                     this.results.push(Finished { output, elapsed });
                     this.selected = index;
                     this.progress = Some((index + 1, total));
@@ -314,6 +353,7 @@ impl QueryTab {
             }
             _ = this.update(cx, |this, cx| {
                 this.progress = None;
+                this.clock = None;
                 cx.notify();
             });
         }));
@@ -404,7 +444,17 @@ impl QueryTab {
     }
 
     fn render_bar(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let status = self.results.get(self.selected).map(summary);
+        let status = match self.started.elapsed().as_secs() {
+            seconds if self.progress.is_some() => (seconds > 0).then(|| format!("{seconds} s")),
+            _ => self.results.get(self.selected).map(summary),
+        };
+        let other = self.other_database().map(|name| {
+            h_flex()
+                .gap_1()
+                .text_color(cx.theme().foreground)
+                .child(div().size_2().rounded_full().bg(cx.theme().warning))
+                .child(format!("Uses {name}"))
+        });
         let run = if let Some((done, total)) = self.progress {
             let label = match total {
                 1 => "Cancel".to_string(),
@@ -468,7 +518,12 @@ impl QueryTab {
                 this.child(run_all)
             })
             .child(run);
-        content_bar(self.title.clone(), div().children(status), actions, cx)
+        content_bar(
+            self.title.clone(),
+            h_flex().gap_2().children(other).children(status),
+            actions,
+            cx,
+        )
     }
 
     fn render_results(&self, cx: &Context<Self>) -> Div {

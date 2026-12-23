@@ -1,7 +1,7 @@
 //! An SSH tunnel through the `ssh` program of the system. It uses the keys, the agent, the
 //! `known_hosts` file, and the `~/.ssh/config` file of the user.
 //!
-//! `ssh` listens on a socket in a private directory, and Tablero owns the local port. If `ssh`
+//! `ssh` listens on a socket in a private directory, and Rowbook owns the local port. If `ssh`
 //! opened the port, another program could take it first and read the password of the database.
 
 use std::{
@@ -43,7 +43,7 @@ struct PrivateDirectory(PathBuf);
 impl PrivateDirectory {
     fn new() -> std::io::Result<Self> {
         // The path of a socket has a limit of 104 bytes on macOS, so the name is short.
-        let name = format!("tablero-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let name = format!("rowbook-{}", &Uuid::new_v4().simple().to_string()[..12]);
         let path = std::env::temp_dir().join(name);
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -118,7 +118,7 @@ fn explain(message: &str, host: &str) -> String {
     let step = if message.contains("Host key verification failed") {
         format!("Run `ssh {host}` one time in a terminal to accept the key of the server.")
     } else if message.contains("Permission denied") {
-        "Make sure that `ssh` can sign in with a key. Tablero does not ask for an SSH password."
+        "Make sure that `ssh` can sign in with a key. Rowbook does not ask for an SSH password."
             .into()
     } else {
         return message.into();

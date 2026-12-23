@@ -1,14 +1,16 @@
 //! The items of the command palette.
 
-use gpui_kit::Action;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::command::CommandItem;
-use tablero_core::{DbObject, ObjectKind, SavedQuery};
+use gpui_kit::component::{Icon, command::CommandItem, h_flex, kbd::Kbd};
+use gpui_kit::{Action, ParentElement as _, SharedString, Styled as _, div};
+use rowbook_core::{DbObject, ObjectKind, SavedQuery};
 
 use crate::actions::*;
 
 /// The palette draws each item, and nobody reads a longer list.
 const MAX_ITEMS: usize = 100;
+/// The tables and the queries that the palette shows before the user types.
+const FIRST_ITEMS: usize = 5;
 
 /// The item that is open. Some commands are only for a table or only for a query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,9 +50,24 @@ impl Choice {
             Self::Reload => IconName::RotateCw,
             Self::Command(_, icon, _) => *icon,
         };
-        CommandItem::new()
-            .label(self.label().to_string())
-            .icon(icon)
+        let label = SharedString::from(self.label().to_string());
+        let item = CommandItem::new().label(label.clone()).icon(icon);
+        let Self::Command(_, _, action) = *self else {
+            return item;
+        };
+        item.child(move |window, _| {
+            // The palette has the focus, so look for the keys in the places where they work.
+            let mut places = ["Workspace", "TableTab", "Grid", "QueryTab"].into_iter();
+            let action = action();
+            let keys = places
+                .find_map(|place| Kbd::binding_for_action(action.as_ref(), Some(place), window));
+            h_flex()
+                .w_full()
+                .gap_2()
+                .child(Icon::new(icon).size_4())
+                .child(div().flex_1().child(label.clone()))
+                .children(keys)
+        })
     }
 }
 
@@ -97,10 +114,12 @@ fn commands(place: Place, has_databases: bool) -> Vec<Choice> {
         }));
     }
     commands.extend([
-        Command("Search tables", IconName::Search, || Box::new(FocusSearch)),
         Choice::Reload,
         Command("Switch connection", IconName::Database, || {
             Box::new(SwitchConnection)
+        }),
+        Command(crate::connect::TITLE, IconName::Sparkles, || {
+            Box::new(ConnectAgents)
         }),
         Command("Switch light and dark", IconName::Moon, || {
             Box::new(ToggleTheme)
@@ -168,7 +187,10 @@ pub fn palette(
         ("Commands", find(commands(place, has_databases), query)),
     ];
     if query.trim().is_empty() {
-        groups.rotate_right(1);
+        // A long list of tables must not hide the commands. A text finds all of them.
+        for (_, choices) in &mut groups[..2] {
+            choices.truncate(FIRST_ITEMS);
+        }
     }
     groups.retain(|(_, choices)| !choices.is_empty());
     groups
@@ -176,7 +198,7 @@ pub fn palette(
 
 #[cfg(test)]
 mod tests {
-    use tablero_core::TableRef;
+    use rowbook_core::TableRef;
 
     use super::{DbObject, ObjectKind, Place, databases, palette};
 
@@ -195,7 +217,8 @@ mod tests {
         assert_eq!(labels("ord"), ["order_items", "orders", "open_orders"]);
         assert_eq!(labels("orders"), ["orders", "open_orders"]);
         assert_eq!(labels("Query"), ["query_log", "New query"]);
-        assert_eq!(labels("")[0], "New query");
+        assert_eq!(labels("")[0], "open_orders");
+        assert!(labels("").contains(&"New query".into()));
         assert!(labels("nothing").is_empty());
     }
 

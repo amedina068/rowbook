@@ -22,7 +22,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tablero_core::{
+use rowbook_core::{
     ChangeSet, ColumnInfo, Connection, DbObject, Error, Filter, FilterOp, ForeignKey, NewValue,
     ObjectKind, ResultSet, SafeMode, Sort, TableQuery, TableRef, Value,
 };
@@ -104,6 +104,8 @@ pub struct TableTab {
     grid: Entity<TableState<GridDelegate>>,
     filters: Vec<FilterRow>,
     show_filters: bool,
+    /// A foreign key made the filters, not the user.
+    from_link: bool,
     show_panel: bool,
     panel: Option<ValuePanel>,
     foreign_keys: Option<Vec<ForeignKey>>,
@@ -168,6 +170,7 @@ impl TableTab {
             grid,
             filters: Vec::new(),
             show_filters: false,
+            from_link: false,
             show_panel: false,
             panel: None,
             foreign_keys: None,
@@ -258,7 +261,7 @@ impl TableTab {
         offset: usize,
         last: Option<Vec<Value>>,
         limit: usize,
-    ) -> impl Future<Output = tablero_core::Result<Page>> + use<> {
+    ) -> impl Future<Output = rowbook_core::Result<Page>> + use<> {
         let driver = self.session.browse.clone();
         let query = TableQuery {
             offset,
@@ -335,7 +338,7 @@ impl TableTab {
                     Ok(page) => this.show(page, limit, window, cx),
                     Err(error) => {
                         let start = if saved {
-                            "The changes are saved, but Tablero cannot show the new rows. "
+                            "The changes are saved, but Rowbook cannot show the new rows. "
                         } else {
                             ""
                         };
@@ -617,6 +620,8 @@ impl TableTab {
         if !self.is_idle() {
             return;
         }
+        // An error of the last save is about the changes from before.
+        self.error = None;
         self.grid.update(cx, |grid, cx| {
             change(grid.delegate_mut());
             cx.notify();
@@ -674,6 +679,25 @@ impl TableTab {
         if let Some((row, column)) = self.selected_cell(cx) {
             self.edit(row, column, window, cx);
         }
+    }
+
+    /// Keeps the text and goes to the cell on the right or on the left.
+    fn edit_beside(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((row, column)) = self.selected_cell(cx) else {
+            return;
+        };
+        self.finish_edit(true, window, cx);
+        let last = self.grid.read(cx).delegate().info.len().saturating_sub(1);
+        let column = if next {
+            (column + 1).min(last)
+        } else {
+            column.saturating_sub(1)
+        };
+        self.grid.update(cx, |grid, cx| {
+            grid.set_selected_cell(row, column, cx);
+            grid.scroll_to_col(column, cx);
+        });
+        self.focus(window, cx);
     }
 
     fn delete_selected(&mut self, _: &DeleteRow, window: &mut Window, cx: &mut Context<Self>) {
@@ -966,7 +990,7 @@ impl TableTab {
         let status = if self.loading {
             "Loading…"
         } else if self.error.is_some() {
-            "Tablero could not read this table."
+            "Rowbook could not read this table."
         } else if !self.query.filters.is_empty() {
             "No rows match the filter."
         } else {
@@ -1038,6 +1062,12 @@ impl Render for TableTab {
             .key_context("Grid")
             .size_full()
             .on_action(cx.listener(Self::edit_selected))
+            .on_action(cx.listener(|this, _: &EditNext, window, cx| {
+                this.edit_beside(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditPrevious, window, cx| {
+                this.edit_beside(false, window, cx);
+            }))
             .on_action(cx.listener(Self::delete_selected))
             .on_action(cx.listener(Self::follow_key))
             .on_action(cx.listener(Self::undo))
@@ -1070,7 +1100,7 @@ impl Render for TableTab {
                 .child(resizable_panel().child(grid))
                 .child(
                     resizable_panel()
-                        .size(px(320.))
+                        .size(px(280.))
                         .size_range(px(220.)..px(900.))
                         .child(self.render_panel(cx)),
                 )
@@ -1085,6 +1115,7 @@ impl Render for TableTab {
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(Self::toggle_filters))
+            .on_action(cx.listener(Self::clear_filters))
             .on_action(cx.listener(Self::sort_column))
             .on_action(cx.listener(Self::cancel_edit))
             .on_action(cx.listener(Self::toggle_panel))

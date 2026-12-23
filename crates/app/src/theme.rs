@@ -1,5 +1,5 @@
 use gpui_kit::component::{Theme, ThemeMode};
-use tablero_core::ConnectionColor;
+use rowbook_core::ConnectionColor;
 
 use gpui_kit::{App, Hsla, Window, hsla, px};
 

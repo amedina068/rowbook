@@ -90,9 +90,40 @@ impl TableTab {
             self.add_filter(target, FilterOp::Equal, Some(value), window, cx);
         }
         self.apply_filters(window, cx);
+        self.from_link = true;
+    }
+
+    pub fn remove_link_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.from_link {
+            self.clear_filters(&ClearFilters, window, cx);
+        }
+    }
+
+    /// Removes all filters and gives the keys back to the table.
+    pub(super) fn clear_filters(
+        &mut self,
+        _: &ClearFilters,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let remove = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            this.filters.clear();
+            this.show_filters = false;
+            this.focus(window, cx);
+            if !this.query.filters.is_empty() {
+                this.apply_filters(window, cx);
+            }
+            cx.notify();
+        };
+        if self.query.filters.is_empty() {
+            // The rows stay, so the changes also stay.
+            return remove(self, window, cx);
+        }
+        self.guard(window, cx, remove);
     }
 
     pub(super) fn apply_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.from_link = false;
         let info = &self.grid.read(cx).delegate().info;
         let columns: Vec<_> = info.iter().map(|column| column.name.clone()).collect();
         let filters = self.filters.iter().filter_map(|row| {
@@ -257,6 +288,7 @@ impl TableTab {
                 this.guard(window, cx, Self::apply_filters);
             }));
         v_flex()
+            .key_context("Filters")
             .gap_2()
             .p_2()
             .border_b_1()

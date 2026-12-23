@@ -33,7 +33,7 @@ impl Postgres {
         let mut options = tokio_postgres::Config::new();
         options
             .host(&config.host)
-            .application_name("Tablero")
+            .application_name("Rowbook")
             // Without these, a lost network shows only after two hours.
             .keepalives_idle(Duration::from_secs(30))
             .keepalives_interval(Duration::from_secs(10))
@@ -167,7 +167,7 @@ async fn check_single(client: &Client, sql: &str) -> Result<()> {
 }
 
 impl Postgres {
-    /// Runs a query of Tablero.
+    /// Runs a query of Rowbook.
     async fn metadata(&self, sql: &str) -> Result<ResultSet> {
         let client = self.client.lock().await;
         run(&client, sql, usize::MAX, NO_STOP).await
@@ -220,7 +220,8 @@ impl Driver for Postgres {
         let sql = format!(
             "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull,
                 pg_catalog.pg_get_expr(d.adbin, d.adrelid),
-                array_position((i.indkey::int2[])[0:i.indnkeyatts - 1], a.attnum)
+                array_position((i.indkey::int2[])[0:i.indnkeyatts - 1], a.attnum),
+                to_jsonb(a)->>'attgenerated' <> ''
             FROM pg_catalog.pg_attribute a
             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -238,6 +239,7 @@ impl Driver for Postgres {
             nullable: text(&row[2]) == "f",
             default: row[3].display(),
             primary_key: text(&row[4]).parse().ok(),
+            generated: text(&row[5]) == "t",
         };
         Ok(result.rows.iter().map(column).collect())
     }

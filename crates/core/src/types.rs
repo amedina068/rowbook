@@ -142,6 +142,8 @@ pub struct ColumnInfo {
     pub default: Option<String>,
     /// The position in the primary key. The first position is 1.
     pub primary_key: Option<u16>,
+    /// The server calculates the value, so nobody can write it.
+    pub generated: bool,
 }
 
 impl ColumnInfo {

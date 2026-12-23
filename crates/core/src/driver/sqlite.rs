@@ -147,7 +147,7 @@ impl Driver for Sqlite {
         self.with(move |connection| {
             // `hidden = 1` is an internal column of a virtual table.
             let mut statement = connection.prepare(
-                "SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_xinfo(?1)
+                "SELECT name, type, \"notnull\", dflt_value, pk, hidden > 1 FROM pragma_table_xinfo(?1)
                 WHERE hidden <> 1 ORDER BY cid",
             )?;
             let columns = statement.query_map([table], |row| {
@@ -157,6 +157,7 @@ impl Driver for Sqlite {
                     nullable: !row.get::<_, bool>(2)?,
                     default: row.get(3)?,
                     primary_key: row.get(4).ok().filter(|position| *position > 0),
+                    generated: row.get(5)?,
                 })
             })?;
             Ok(columns.collect::<Result<_, _>>()?)

@@ -1,6 +1,7 @@
 mod actions;
 mod app;
 mod catalog;
+mod connect;
 mod dialogs;
 mod form;
 mod grid;
@@ -20,13 +21,13 @@ use gpui_kit::{
     AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, point, px,
     size,
 };
-use tablero_core::ConnectionStore;
+use rowbook_core::ConnectionStore;
 
 fn main() {
     // macOS can start an app with its own arguments, so ignore an unknown one.
     if std::env::args().nth(1).as_deref() == Some("mcp") {
-        if let Err(error) = tablero_core::mcp::run() {
-            eprintln!("tablero mcp: {error}");
+        if let Err(error) = rowbook_core::mcp::run() {
+            eprintln!("rowbook mcp: {error}");
             std::process::exit(1);
         }
         return;
@@ -51,7 +52,7 @@ fn main() {
                     cx,
                 ))),
                 window_min_size: Some(size(px(720.), px(480.))),
-                app_id: Some("dev.tablero.app".into()),
+                app_id: Some("dev.rowbook.app".into()),
                 titlebar: Some(TitlebarOptions {
                     traffic_light_position: Some(point(px(18.), px(17.))),
                     ..TitleBar::title_bar_options()
@@ -59,7 +60,7 @@ fn main() {
                 ..TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
-                window.set_window_title("Tablero");
+                window.set_window_title("Rowbook");
                 cx.new(|cx| app::AppView::new(ConnectionStore::default_location(), window, cx))
             })
             .detach_and_log_err(cx);

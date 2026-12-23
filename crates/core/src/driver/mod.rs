@@ -61,6 +61,8 @@ struct Endpoint {
 /// It never runs a statement of the user again, because the first one can have had an effect.
 pub struct Connection {
     config: ConnectionConfig,
+    /// The database that the session uses. `USE` changes it, and a new session must keep it.
+    database: std::sync::Mutex<String>,
     password: Option<String>,
     session: Mutex<Option<Arc<dyn Driver>>>,
     last_use: std::sync::Mutex<Instant>,
@@ -70,6 +72,10 @@ pub struct Connection {
     unfinished: AtomicBool,
     committing: AtomicBool,
     in_transaction: AtomicBool,
+    /// `true` if a statement of the user can have changed the session, for example `SET`.
+    has_state: AtomicBool,
+    /// `true` if that session is gone and the user does not know it.
+    lost_state: AtomicBool,
 }
 
 /// Counts the statements that run now, also if the future goes away.
@@ -96,6 +102,7 @@ impl Connection {
     pub fn closed(config: &ConnectionConfig, password: Option<&str>) -> Arc<Self> {
         Arc::new(Self {
             config: config.clone(),
+            database: std::sync::Mutex::new(config.database.clone()),
             password: password.map(Into::into),
             session: Mutex::new(None),
             last_use: std::sync::Mutex::new(Instant::now()),
@@ -103,11 +110,21 @@ impl Connection {
             unfinished: AtomicBool::new(false),
             committing: AtomicBool::new(false),
             in_transaction: AtomicBool::new(false),
+            has_state: AtomicBool::new(false),
+            lost_state: AtomicBool::new(false),
         })
     }
 
     pub fn dialect(&self) -> Dialect {
         self.config.dialect
+    }
+
+    /// The database where the next statement runs.
+    pub fn database(&self) -> String {
+        self.database
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// `true` while a statement runs or waits.
@@ -130,7 +147,11 @@ impl Connection {
         if let Some(session) = &*session {
             return Ok(session.clone());
         }
-        let opened = open(&self.config, self.password.as_deref()).await;
+        let config = ConnectionConfig {
+            database: self.database(),
+            ..self.config.clone()
+        };
+        let opened = open(&config, self.password.as_deref()).await;
         let opened = opened.map_err(|error| {
             Error::Open(Box::new(match error {
                 // There was no connection before, so the server was not lost.
@@ -163,6 +184,9 @@ impl Connection {
     }
 
     async fn lose(&self) {
+        if self.has_state.swap(false, Ordering::SeqCst) {
+            self.lost_state.store(true, Ordering::SeqCst);
+        }
         *self.session.lock().await = None;
     }
 
@@ -175,7 +199,7 @@ impl Connection {
         result
     }
 
-    /// Runs a read of Tablero. It has no effect on the server, so it can run a second time.
+    /// Runs a read of Rowbook. It has no effect on the server, so it can run a second time.
     async fn read<T, F: Future<Output = Result<T>> + Send>(
         &self,
         work: impl Fn(Arc<dyn Driver>) -> F + Send + Sync,
@@ -226,11 +250,23 @@ impl Connection {
         } else {
             self.live_session().await?
         };
+        // The statement can depend on `SET search_path` or on a temporary table.
+        if self.lost_state.swap(false, Ordering::SeqCst) {
+            return Err(Error::NewSession);
+        }
+        let is_plain_read = sql::can_stop_early(sql, self.dialect());
+        if !is_plain_read {
+            self.has_state.store(true, Ordering::SeqCst);
+        }
         // A stop is an error for the server, and an error ends the work of a transaction.
-        let stop_early = !self.in_transaction() && sql::can_stop_early(sql, self.dialect());
+        let stop_early = !self.in_transaction() && is_plain_read;
         self.unfinished.store(true, Ordering::SeqCst);
         let result = session.query(sql, max_rows, stop_early).await;
         self.unfinished.store(false, Ordering::SeqCst);
+        if result.is_ok() && sql::can_change_database(sql, self.dialect()) {
+            let current = session.databases().await?.current.unwrap_or_default();
+            *self.database.lock().unwrap_or_else(|e| e.into_inner()) = current;
+        }
         let open = match session.in_transaction() {
             None if result.is_ok() => sql::transaction_after(sql, self.dialect()),
             open => open,
@@ -241,7 +277,12 @@ impl Connection {
         {
             self.in_transaction.store(open, Ordering::SeqCst);
         }
-        self.check(result).await
+        let result = self.check(result).await;
+        if matches!(result, Err(Error::ConnectionLost)) {
+            // This error tells the user.
+            self.lost_state.store(false, Ordering::SeqCst);
+        }
+        result
     }
 
     /// Runs all statements in one transaction. Each one must change exactly one row. If one
