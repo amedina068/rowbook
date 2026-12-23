@@ -9,10 +9,12 @@ use tokio::sync::Mutex;
 use tokio_postgres::{CancelToken, Client, SimpleQueryMessage, config::SslMode, error::SqlState};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use super::{Driver, Endpoint, NO_STOP, check_affected, group_foreign_keys, list_databases};
+use super::{
+    Driver, Endpoint, NO_STOP, check_affected, group_foreign_keys, group_indexes, list_databases,
+};
 use crate::{
-    ColumnInfo, ConnectionConfig, Databases, DbObject, Dialect, Error, ForeignKey, ObjectKind,
-    Result, ResultSet, SafeMode, TableRef, TlsMode, Value, tls,
+    ColumnInfo, ConnectionConfig, Databases, DbObject, Dialect, Error, ForeignKey, IndexInfo,
+    ObjectKind, Result, ResultSet, SafeMode, TableRef, TlsMode, Value, tls,
 };
 
 pub struct Postgres {
@@ -267,6 +269,30 @@ impl Driver for Postgres {
         Ok(group_foreign_keys(rows.iter().map(|row| {
             let part = |index: usize| text(&row[index]);
             (part(0), part(1), Some(part(2)), part(3), part(4))
+        })))
+    }
+
+    async fn indexes(&self, table: &TableRef) -> Result<Vec<IndexInfo>> {
+        let sql = format!(
+            "SELECT c.relname, pg_catalog.pg_get_indexdef(i.indexrelid, k.n, true), i.indisunique,
+                i.indisprimary, pg_catalog.pg_get_expr(i.indpred, i.indrelid, true)
+            FROM pg_catalog.pg_index i
+            JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+            JOIN pg_catalog.pg_class r ON r.oid = i.indrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace
+            CROSS JOIN LATERAL generate_series(1, i.indnkeyatts::int) AS k(n)
+            WHERE n.nspname = {} AND r.relname = {}
+            ORDER BY c.relname, k.n",
+            Dialect::Postgres.quote_text(table.schema.as_deref().unwrap_or("public"))?,
+            Dialect::Postgres.quote_text(&table.name)?,
+        );
+        let rows = self.metadata(&sql).await?.rows;
+        Ok(group_indexes(rows.iter().map(|row| IndexInfo {
+            name: text(&row[0]),
+            columns: vec![text(&row[1])],
+            unique: text(&row[2]) == "t",
+            primary: text(&row[3]) == "t",
+            condition: row[4].display(),
         })))
     }
 

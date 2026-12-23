@@ -68,6 +68,13 @@ On Linux, use `Ctrl` where this file says `⌘`. The demo database is a shop wit
 1. In `orders`, select a cell in `customer_id`. Press `⌘↵`. The customer appears.
 2. Press `⌘[`. The orders return.
 
+## F-08b Structure
+
+1. Open `orders`. Press `⌘D`, or select the structure icon at the top. The columns, their types, and the indexes appear.
+2. Select a name under **Refers to**. That table opens with its rows.
+3. Go back to `orders`. Press `Esc`. The rows return.
+4. Change a cell and do not save it. Open and close the structure. The change is still there.
+
 ## F-09 Queries
 
 1. Press `⌘T`. Type `select * from ord`. The app suggests table names.

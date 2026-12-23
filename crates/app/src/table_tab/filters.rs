@@ -63,6 +63,11 @@ impl TableTab {
     }
 
     pub(super) fn toggle_filters(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        if self.structure.is_some() {
+            self.show_rows(window, cx);
+            // The filters that were open are visible again.
+            self.show_filters = false;
+        }
         self.show_filters = !self.show_filters;
         if !self.show_filters {
             self.focus(window, cx);
@@ -84,6 +89,10 @@ impl TableTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.structure = None;
+        if values.is_empty() {
+            return self.clear_filters(&ClearFilters, window, cx);
+        }
         self.filters.clear();
         for (column, value) in values {
             let target = Target::Column(column);

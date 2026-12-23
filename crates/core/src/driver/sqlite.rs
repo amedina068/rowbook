@@ -9,10 +9,10 @@ use std::{
 use async_trait::async_trait;
 use rusqlite::{Connection, InterruptHandle, OpenFlags, types::ValueRef};
 
-use super::{Driver, check_affected, group_foreign_keys};
+use super::{Driver, check_affected, group_foreign_keys, group_indexes};
 use crate::{
-    ColumnInfo, ConnectionConfig, Databases, DbObject, Error, ForeignKey, ObjectKind, Result,
-    ResultSet, SafeMode, TableRef, Value,
+    ColumnInfo, ConnectionConfig, Databases, DbObject, Error, ForeignKey, IndexInfo, ObjectKind,
+    Result, ResultSet, SafeMode, TableRef, Value, sql,
 };
 
 pub struct Sqlite {
@@ -182,6 +182,33 @@ impl Driver for Sqlite {
                 Ok((id.to_string(), row.get(1)?, None, row.get(2)?, row.get(3)?))
             })?;
             Ok(group_foreign_keys(rows.collect::<Result<Vec<_>, _>>()?))
+        })
+        .await
+    }
+
+    async fn indexes(&self, table: &TableRef) -> Result<Vec<IndexInfo>> {
+        let table = table.name.clone();
+        self.with(move |connection| {
+            // SQLite keeps the condition only in the text of the index.
+            let mut statement = connection.prepare(
+                "SELECT l.name, COALESCE(i.name, '(expression)'), l.\"unique\", l.origin = 'pk',
+                    CASE WHEN l.partial THEN m.sql END
+                FROM pragma_index_list(?1) l
+                JOIN pragma_index_info(l.name) i
+                LEFT JOIN sqlite_master m ON m.type = 'index' AND m.name = l.name
+                ORDER BY l.name, i.seqno",
+            )?;
+            let rows = statement.query_map([table], |row| {
+                let sql: Option<String> = row.get(4)?;
+                Ok(IndexInfo {
+                    name: row.get(0)?,
+                    columns: vec![row.get(1)?],
+                    unique: row.get(2)?,
+                    primary: row.get(3)?,
+                    condition: sql.and_then(|sql| sql::last_condition(&sql)),
+                })
+            })?;
+            Ok(group_indexes(rows.collect::<Result<Vec<_>, _>>()?))
         })
         .await
     }

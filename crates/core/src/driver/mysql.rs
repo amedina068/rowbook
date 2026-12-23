@@ -8,10 +8,12 @@ use mysql_async::{
 };
 use tokio::sync::Mutex;
 
-use super::{Driver, Endpoint, NO_STOP, check_affected, group_foreign_keys, list_databases};
+use super::{
+    Driver, Endpoint, NO_STOP, check_affected, group_foreign_keys, group_indexes, list_databases,
+};
 use crate::{
-    ColumnInfo, ConnectionConfig, Databases, DbObject, Dialect, Error, ForeignKey, ObjectKind,
-    Result, ResultSet, SafeMode, TableRef, TlsMode, Value,
+    ColumnInfo, ConnectionConfig, Databases, DbObject, Dialect, Error, ForeignKey, IndexInfo,
+    ObjectKind, Result, ResultSet, SafeMode, TableRef, TlsMode, Value,
 };
 
 pub struct MySql {
@@ -274,6 +276,30 @@ impl Driver for MySql {
         Ok(group_foreign_keys(rows.iter().map(|row| {
             let part = |index: usize| text(&row[index]);
             (part(0), part(1), Some(part(2)), part(3), part(4))
+        })))
+    }
+
+    async fn indexes(&self, table: &TableRef) -> Result<Vec<IndexInfo>> {
+        let schema = match &table.schema {
+            Some(schema) => Dialect::MySql.quote_text(schema)?,
+            None => "DATABASE()".into(),
+        };
+        // A part that is an expression has no column name.
+        let sql = format!(
+            "SELECT index_name, COALESCE(column_name, '(expression)'), non_unique = 0,
+                index_name = 'PRIMARY', NULL
+            FROM information_schema.statistics
+            WHERE table_schema = {schema} AND table_name = {}
+            ORDER BY index_name, seq_in_index",
+            Dialect::MySql.quote_text(&table.name)?,
+        );
+        let rows = self.metadata(&sql).await?.rows;
+        Ok(group_indexes(rows.iter().map(|row| IndexInfo {
+            name: text(&row[0]),
+            columns: vec![text(&row[1])],
+            unique: text(&row[2]) == "1",
+            primary: text(&row[3]) == "1",
+            condition: row[4].display(),
         })))
     }
 

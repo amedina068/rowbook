@@ -1,6 +1,7 @@
 //! One open table: its rows, its filters, and its staged changes.
 
 mod filters;
+mod structure;
 mod value_panel;
 
 use std::sync::{
@@ -17,6 +18,7 @@ use gpui_kit::component::{
     input::{self, Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     resizable::{h_resizable, resizable_panel},
+    spinner::Spinner,
     table::{DataTable, TableEvent, TableSelection, TableState},
     v_flex,
 };
@@ -28,6 +30,7 @@ use rowbook_core::{
 };
 
 use filters::{FilterRow, Target};
+use structure::Structure;
 use value_panel::ValuePanel;
 
 use crate::{
@@ -39,7 +42,7 @@ use crate::{
         select_to, selected_rows, track_selection,
     },
     runtime,
-    ui::{bar_title, content_bar},
+    ui::{bar_title, content_bar, short_text},
     welcome::Session,
 };
 
@@ -108,6 +111,10 @@ pub struct TableTab {
     from_link: bool,
     show_panel: bool,
     panel: Option<ValuePanel>,
+    /// The view of the structure. It takes the place of the rows.
+    structure: Option<Structure>,
+    structure_load: Option<Task<()>>,
+    structure_focus: FocusHandle,
     foreign_keys: Option<Vec<ForeignKey>>,
     total: Option<u64>,
     counting: bool,
@@ -173,6 +180,9 @@ impl TableTab {
             from_link: false,
             show_panel: false,
             panel: None,
+            structure: None,
+            structure_load: None,
+            structure_focus: cx.focus_handle(),
             foreign_keys: None,
             total: None,
             counting: false,
@@ -192,7 +202,15 @@ impl TableTab {
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
-        self.grid.focus_handle(cx).focus(window, cx);
+        match self.structure {
+            Some(_) => self.structure_focus.focus(window, cx),
+            None => self.grid.focus_handle(cx).focus(window, cx),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn shows_structure(&self) -> bool {
+        matches!(self.structure, Some(Structure::Ready { .. }))
     }
 
     fn select_cell(&self, row: usize, column: usize, cx: &mut Context<Self>) {
@@ -645,6 +663,7 @@ impl TableTab {
     }
 
     fn add_row(&mut self, _: &AddRow, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_rows(window, cx);
         if !self.is_idle() || !self.grid.read(cx).delegate().editable {
             return;
         }
@@ -858,6 +877,9 @@ impl TableTab {
     // Pages
 
     fn refresh(&mut self, _: &Refresh, window: &mut Window, cx: &mut Context<Self>) {
+        if self.structure.is_some() {
+            self.load_structure(window, cx);
+        }
         self.guard(window, cx, |this, window, cx| {
             this.forget_count();
             this.reload(window, cx);
@@ -1033,6 +1055,25 @@ impl TableTab {
             .accessibility_label("Refresh")
             .tooltip_with_action("Refresh", &Refresh, Some("TableTab"))
             .on_click(cx.listener(|this, _, window, cx| this.refresh(&Refresh, window, cx)));
+        let is_structure = self.structure.is_some();
+        let structure = Button::new("structure")
+            .ghost()
+            .small()
+            .icon(IconName::TableProperties)
+            .accessibility_label("Structure")
+            .selected(is_structure)
+            .tooltip_with_action(
+                if is_structure {
+                    "Show the rows"
+                } else {
+                    "Show the structure"
+                },
+                &ShowStructure,
+                Some("TableTab"),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_structure(&ShowStructure, window, cx);
+            }));
         let details = h_flex()
             .gap_2()
             .child(self.render_count(cx))
@@ -1047,8 +1088,9 @@ impl TableTab {
             .when(changes > 0, |this| {
                 this.child(self.render_changes(changes, cx))
             })
-            .when(read_only.is_none(), |this| this.child(add))
-            .child(filter)
+            .when(read_only.is_none() && !is_structure, |this| this.child(add))
+            .when(!is_structure, |this| this.child(filter))
+            .child(structure)
             .child(refresh);
         content_bar(
             bar_title(self.object.table.name.clone()),
@@ -1100,7 +1142,9 @@ impl Render for TableTab {
                     .focus_ring(false)
                     .accessibility_label(self.object.table.name.clone()),
             );
-        let content = if self.show_panel {
+        let content = if let Some(structure) = &self.structure {
+            self.render_structure(structure, cx).into_any_element()
+        } else if self.show_panel {
             h_resizable("table-split")
                 .child(resizable_panel().child(grid))
                 .child(
@@ -1120,6 +1164,7 @@ impl Render for TableTab {
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(Self::toggle_filters))
+            .on_action(cx.listener(Self::toggle_structure))
             .on_action(cx.listener(Self::clear_filters))
             .on_action(cx.listener(Self::sort_column))
             .on_action(cx.listener(Self::cancel_edit))
@@ -1137,7 +1182,7 @@ impl Render for TableTab {
             }))
             .child(self.render_bar(count, cx))
             .children(self.error.clone().map(|error| self.render_error(error, cx)))
-            .when(self.show_filters, |this| {
+            .when(self.show_filters && self.structure.is_none(), |this| {
                 this.child(self.render_filters(cx))
             })
             .child(div().flex_1().min_h_0().child(content))

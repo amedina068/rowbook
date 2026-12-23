@@ -85,6 +85,9 @@ fn commands(place: Place, has_databases: bool) -> Vec<Choice> {
                 Box::new(SortColumn)
             }),
             Command("Refresh rows", IconName::RotateCw, || Box::new(Refresh)),
+            Command("Show the structure", IconName::TableProperties, || {
+                Box::new(ShowStructure)
+            }),
             Command("Add a row", IconName::Plus, || Box::new(AddRow)),
             Command("Delete the row", IconName::Trash, || Box::new(DeleteRow)),
             Command("Save changes", IconName::Check, || Box::new(Save)),
