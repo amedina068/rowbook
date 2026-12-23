@@ -240,6 +240,15 @@ impl ConnectionForm {
         event: fn(ConnectionConfig, Option<String>) -> FormEvent,
         cx: &mut Context<Self>,
     ) -> bool {
+        // The fields do not have the values of a URL with an error. They can have old values.
+        let url = self.url.read(cx).value().trim().to_string();
+        if !url.is_empty()
+            && let Err(error) = ConnectionConfig::from_url(&url)
+        {
+            self.error = Some(error.to_string().into());
+            cx.notify();
+            return false;
+        }
         let config = self.read(cx);
         self.error = config.as_ref().err().map(|message| (*message).into());
         cx.notify();
@@ -289,6 +298,10 @@ impl ConnectionForm {
         .detach();
     }
 
+    fn text_field(label: &'static str, input: &Entity<InputState>, cx: &App) -> Div {
+        Self::field(label, Input::new(input).aria_label(label), cx)
+    }
+
     fn field(label: &'static str, control: impl IntoElement, cx: &App) -> Div {
         v_flex()
             .flex_1()
@@ -335,23 +348,25 @@ impl ConnectionForm {
     }
 
     fn server_fields(&self, cx: &App) -> Div {
-        let port = Self::field("Port", Input::new(&self.port), cx);
-        let password = Input::new(&self.password).mask_toggle();
+        let port = Self::text_field("Port", &self.port, cx);
+        let password = Input::new(&self.password)
+            .aria_label("Password")
+            .mask_toggle();
         v_flex()
             .gap_3()
             .child(
                 h_flex()
                     .gap_3()
-                    .child(Self::field("Host", Input::new(&self.host), cx))
+                    .child(Self::text_field("Host", &self.host, cx))
                     .child(port.flex_none().w_24()),
             )
             .child(
                 h_flex()
                     .gap_3()
-                    .child(Self::field("User", Input::new(&self.user), cx))
+                    .child(Self::text_field("User", &self.user, cx))
                     .child(Self::field("Password", password, cx)),
             )
-            .child(Self::field("Database", Input::new(&self.database), cx))
+            .child(Self::text_field("Database", &self.database, cx))
     }
 
     fn more_fields(&self, cx: &mut Context<Self>) -> Div {
@@ -410,6 +425,16 @@ impl ConnectionForm {
                     ),
             )
             .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "For Claude Code: copy this command, paste it in the Terminal app, and \
+                         press Enter. Then ask Claude: “List my databases in Tablero.”",
+                    ),
+            )
+            .child(
                 Button::new("copy-setup")
                     .outline()
                     .xsmall()
@@ -417,7 +442,7 @@ impl ConnectionForm {
                     .label("Copy setup command")
                     .on_click(|_, window, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(setup_command()));
-                        window.push_notification("Paste the command in a terminal.", cx);
+                        window.push_notification("Copied", cx);
                     }),
             );
         let form = cx.entity();
@@ -443,15 +468,15 @@ impl ConnectionForm {
             });
         let ssh_host = h_flex()
             .gap_2()
-            .child(Input::new(&self.ssh_host))
+            .child(Input::new(&self.ssh_host).aria_label("SSH host"))
             .when(!self.ssh_hosts.is_empty(), |this| this.child(choose_host));
-        let ssh_user = Self::field("SSH user", Input::new(&self.ssh_user), cx);
+        let ssh_user = Self::text_field("SSH user", &self.ssh_user, cx);
         v_flex()
             .gap_3()
             .child(
                 h_flex()
                     .gap_3()
-                    .child(Self::field("Name", Input::new(&self.name), cx))
+                    .child(Self::text_field("Name", &self.name, cx))
                     .child(Self::field("Color", color, cx).flex_none().w_32()),
             )
             .child(
@@ -501,7 +526,7 @@ impl ConnectionForm {
             .on_click(cx.listener(|this, _, window, cx| this.choose_file(window, cx)));
         let control = h_flex()
             .gap_2()
-            .child(Input::new(&self.database))
+            .child(Input::new(&self.database).aria_label("File"))
             .child(choose);
         Self::field("File", control, cx)
     }
@@ -574,7 +599,7 @@ impl Render for ConnectionForm {
             .gap_4()
             .child(div().text_lg().font_semibold().child(title))
             .when(self.is_new, |this| {
-                this.child(Self::field("Paste a URL", Input::new(&self.url), cx))
+                this.child(Self::text_field("Paste a URL", &self.url, cx))
             })
             .child(dialects)
             .child(match dialect {

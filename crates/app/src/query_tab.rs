@@ -22,7 +22,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tablero_core::{
-    Connection, Dialect, ResultSet,
+    Connection, Dialect, Error, ResultSet,
     config::Decision,
     queries::title,
     sql::{split, statement_at},
@@ -48,6 +48,7 @@ enum Output {
         truncated: bool,
     },
     Changed(u64),
+    Stopped,
     Error(SharedString),
 }
 
@@ -148,7 +149,6 @@ impl QueryTab {
         self.editor.clone()
     }
 
-    #[cfg(test)]
     pub fn is_idle(&self) -> bool {
         self.progress.is_none()
     }
@@ -280,7 +280,17 @@ impl QueryTab {
                 let updated = this.update_in(cx, |this, window, cx| {
                     let output = match result {
                         Ok(result) => this.output(result, window, cx),
-                        Err(error) => Output::Error(error.to_string().into()),
+                        Err(Error::Stopped) => Output::Stopped,
+                        Err(error) => {
+                            let mut text = error.to_string();
+                            if index + 1 < total {
+                                text.push_str(&format!(
+                                    "\nStatement {} of {total} failed, so the next ones did not run.",
+                                    index + 1
+                                ));
+                            }
+                            Output::Error(text.into())
+                        }
                     };
                     this.results.push(Finished { output, elapsed });
                     this.selected = index;
@@ -453,7 +463,7 @@ impl QueryTab {
         let transaction = h_flex()
             .gap_1()
             .child(div().size_2().rounded_full().bg(theme.warning))
-            .child(div().px_1().text_sm().child("Transaction open"))
+            .child(div().px_1().text_sm().child("Transaction"))
             .child(roll_back)
             .child(commit)
             .child(div().w_px().h_4().mx_2().bg(theme.border));
@@ -503,7 +513,7 @@ impl QueryTab {
                             .bordered(false)
                             .focus_ring(false),
                     ),
-                Output::Changed(_) => message(summary(finished).into()),
+                Output::Changed(_) | Output::Stopped => message(summary(finished).into()),
                 Output::Error(error) => h_flex()
                     .items_start()
                     .gap_2()
@@ -549,6 +559,7 @@ fn summary(finished: &Finished) -> String {
         Output::Rows { count, .. } => format!("{} · {time}", dialogs::rows(*count as u64)),
         Output::Changed(0) => format!("Done · {time}"),
         Output::Changed(count) => format!("{} changed · {time}", dialogs::rows(*count)),
+        Output::Stopped => format!("Stopped · {time}"),
         Output::Error(_) => "Error".into(),
     }
 }

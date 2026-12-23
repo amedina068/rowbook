@@ -277,7 +277,7 @@ impl Driver for MySql {
         for statement in statements {
             let result = match connection.query_drop(statement).await {
                 Ok(()) => check_affected(connection.affected_rows(), statement),
-                Err(error) => Err(error.into()),
+                Err(error) => Err(Error::from(error).in_statement(statement)),
             };
             if let Err(error) = result {
                 // If the connection is lost, the server does the rollback.

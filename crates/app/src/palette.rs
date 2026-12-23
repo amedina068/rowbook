@@ -59,6 +59,9 @@ fn commands(place: Place) -> Vec<Choice> {
         Place::Nothing => {}
         Place::Table => commands.extend([
             Command("Filter rows", IconName::ListFilter, || Box::new(Find)),
+            Command("Sort by this column", IconName::ArrowUpDown, || {
+                Box::new(SortColumn)
+            }),
             Command("Refresh rows", IconName::RotateCw, || Box::new(Refresh)),
             Command("Add a row", IconName::Plus, || Box::new(AddRow)),
             Command("Delete the row", IconName::Trash, || Box::new(DeleteRow)),
@@ -84,6 +87,7 @@ fn commands(place: Place) -> Vec<Choice> {
         ]),
     }
     commands.extend([
+        Command("Search tables", IconName::Search, || Box::new(FocusSearch)),
         Choice::Reload,
         Command("Switch connection", IconName::Database, || {
             Box::new(SwitchConnection)

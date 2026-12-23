@@ -276,7 +276,9 @@ impl Driver for Postgres {
             .await?;
         let result = async {
             for statement in statements {
-                let result = run(&client, statement, 0, NO_STOP).await?;
+                let result = run(&client, statement, 0, NO_STOP)
+                    .await
+                    .map_err(|error| error.in_statement(statement))?;
                 check_affected(result.affected.unwrap_or(0), statement)?;
             }
             Ok(())

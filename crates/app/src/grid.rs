@@ -352,7 +352,13 @@ impl TableDelegate for GridDelegate {
             return div()
                 .key_context("CellEditor")
                 .size_full()
-                .child(Input::new(&editor.input).xsmall().appearance(false).px_2())
+                .child(
+                    Input::new(&editor.input)
+                        .xsmall()
+                        .appearance(false)
+                        .px_2()
+                        .text_size(px(13.)),
+                )
                 .into_any_element();
         }
         let theme = cx.theme();
@@ -388,9 +394,7 @@ impl TableDelegate for GridDelegate {
                     .whitespace_nowrap()
                     .text_size(px(13.))
                     .when(numeric, |this| this.text_right().font_features(tabular()))
-                    .when(is_mark, |this| {
-                        this.text_xs().text_color(theme.muted_foreground)
-                    })
+                    .when(is_mark, |this| this.text_color(theme.muted_foreground))
                     .when(deleted, |this| this.line_through().text_color(theme.danger))
                     .child(text),
             )

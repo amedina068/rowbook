@@ -69,6 +69,8 @@ pub enum Filter {
     /// The column contains exactly this value. The value keeps its type, so this also finds binary
     /// values.
     Value { column: String, value: Value },
+    /// One of the columns contains this text.
+    Any { columns: Vec<String>, value: String },
     /// A condition that the user wrote. It goes into the WHERE clause without changes.
     Raw(String),
 }
@@ -82,6 +84,18 @@ impl Filter {
                     return Err(Error::InvalidFilter);
                 }
                 return Ok(format!("({text}\n)"));
+            }
+            Filter::Any { columns, value } => {
+                let contains = |column: &String| {
+                    let filter = Filter::Column {
+                        column: column.clone(),
+                        op: FilterOp::Contains,
+                        value: value.clone(),
+                    };
+                    filter.to_sql(dialect)
+                };
+                let conditions = columns.iter().map(contains).collect::<Result<Vec<_>>>()?;
+                return Ok(format!("({})", conditions.join(" OR ")));
             }
             Filter::Value { column, value } => {
                 let column = dialect.quote_ident(column);
@@ -381,10 +395,14 @@ mod tests {
             filter("a", FilterOp::Contains, "5%'!"),
             filter("b", FilterOp::In, "1, 2"),
             Filter::Raw("c > ';' -- note".into()),
+            Filter::Any {
+                columns: vec!["a".into(), "b".into()],
+                value: "x".into(),
+            },
         ];
         assert_eq!(
             query.count(Dialect::Sqlite).unwrap(),
-            "SELECT COUNT(*) FROM \"t\" WHERE \"a\" LIKE '%5!%''!!%' ESCAPE '!' AND \"b\" IN ('1', '2') AND (c > ';' -- note\n)"
+            "SELECT COUNT(*) FROM \"t\" WHERE \"a\" LIKE '%5!%''!!%' ESCAPE '!' AND \"b\" IN ('1', '2') AND (c > ';' -- note\n) AND (\"a\" LIKE '%x%' ESCAPE '!' OR \"b\" LIKE '%x%' ESCAPE '!')"
         );
     }
 

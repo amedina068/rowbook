@@ -7,7 +7,9 @@ use gpui_kit::{
     VisualTestContext, Window, WindowOptions,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
-use tablero_core::{ConnectionConfig, ConnectionStore, Dialect, SafeMode, SavedQuery, connect};
+use tablero_core::{
+    ConnectionConfig, ConnectionStore, Dialect, SafeMode, SavedQuery, Value, connect,
+};
 use tempfile::TempDir;
 
 use crate::{app::AppView, runtime, workspace::Workspace};
@@ -320,6 +322,15 @@ fn a_failed_save_changes_nothing_and_keeps_the_edits(cx: &mut TestAppContext) {
         table.read(cx).error().unwrap().to_string()
     });
     assert!(error.starts_with("Nothing was saved."), "{error}");
+    assert!(error.to_lowercase().contains("insert into"), "{error}");
+
+    // The error is about the changes, so it goes away with them.
+    app.click("discard");
+    let has_error = app.workspace(|workspace, _, cx| {
+        let table = workspace.active_table().unwrap();
+        table.read(cx).error().is_some()
+    });
+    assert!(!has_error);
 }
 
 #[gpui_kit::test]
@@ -552,15 +563,17 @@ fn a_scroll_to_the_end_loads_more_rows(cx: &mut TestAppContext) {
         let grid = workspace.read(cx).active_table().unwrap().read(cx).grid();
         grid.read(cx).delegate().rows.len()
     };
-    for (shown, next) in [(300, 600), (600, 700)] {
-        app.wait("a page", |app, cx| rows(app, cx) == shown);
+    app.wait("the first page", |app, cx| rows(app, cx) == 300);
+    // The grid can ask for the page after the next one before the test looks at it.
+    for shown in [300, 600] {
         app.workspace(|workspace, _, cx| {
             let grid = workspace.active_table().unwrap().read(cx).grid();
             grid.update(cx, |grid, cx| grid.scroll_to_row(shown - 1, cx));
         });
         app.has("pets");
-        app.wait("the next page", |app, cx| rows(app, cx) == next);
+        app.wait("the next page", |app, cx| rows(app, cx) > shown);
     }
+    app.wait("the last page", |app, cx| rows(app, cx) == 700);
     let is_complete = app.workspace(|workspace, _, cx| {
         let grid = workspace.active_table().unwrap().read(cx).grid();
         !grid.read(cx).delegate().has_more
@@ -667,7 +680,8 @@ fn a_stop_also_stops_the_next_statements(cx: &mut TestAppContext) {
     std::thread::sleep(Duration::from_millis(300));
     app.click("cancel-query");
     app.idle();
-    assert_eq!(app.summaries(), ["Error"]);
+    let summaries = app.summaries();
+    assert!(summaries.len() == 1 && summaries[0].starts_with("Stopped"));
     assert_eq!(app.names(), ["Ana", "Luis", "Eva"]);
 }
 
@@ -688,4 +702,116 @@ fn a_suggestion_of_an_agent_appears_and_does_not_run(cx: &mut TestAppContext) {
     });
     assert_eq!(titles, ["Agent: Clean up"]);
     assert_eq!(app.names(), ["Ana", "Luis", "Eva"]);
+}
+
+#[gpui_kit::test]
+fn the_keyboard_goes_to_each_cell_and_sorts(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.open("people");
+    app.focus_table();
+    app.keys("down right enter secondary-a");
+    app.type_text("Zoe");
+    app.keys("enter secondary-s");
+    app.click("ok");
+    app.idle();
+    assert_eq!(app.names(), ["Ana", "Zoe", "Eva"]);
+
+    // After a range, the keys go back to one cell in the same column.
+    app.focus_table();
+    app.keys("shift-down up enter secondary-a");
+    app.type_text("Bea");
+    app.keys("enter");
+    assert_eq!(app.change_count(), 1);
+    app.keys("secondary-z");
+
+    app.workspace(|_, window, cx| {
+        window.dispatch_action(Box::new(crate::actions::SortColumn), cx);
+    });
+    app.idle();
+    let first = app.workspace(|workspace, _, cx| {
+        let grid = workspace.active_table().unwrap().read(cx).grid();
+        grid.read(cx).delegate().rows[0][1].display()
+    });
+    assert_eq!(first.as_deref(), Some("Ana"));
+}
+
+#[gpui_kit::test]
+fn the_arrow_keys_open_a_table_from_the_search(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.keys("secondary-shift-f down down enter");
+    app.idle();
+    let name = app.workspace(|workspace, _, cx| {
+        let table = workspace.active_table().unwrap();
+        table.read(cx).object.table.name.clone()
+    });
+    assert_eq!(name, "people");
+}
+
+#[gpui_kit::test]
+fn the_keyboard_works_after_a_disconnect(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.open("people");
+    app.focus_table();
+    app.keys("secondary-shift-k");
+    app.wait("the list", |app, cx| app.read(cx).workspace().is_none());
+    app.keys("tab tab enter");
+    app.connected();
+}
+
+#[gpui_kit::test]
+fn a_url_with_an_error_does_not_use_the_old_fields(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.keys("secondary-shift-k");
+    app.wait("the list", |app, cx| app.read(cx).workspace().is_none());
+    app.click("new-connection");
+    let path = app.folder.path().join("shop.db").display().to_string();
+    app.type_text(&format!("sqlite://{path}"));
+    app.keys("secondary-a");
+    app.type_text("hello world");
+    app.click("connect");
+    std::thread::sleep(Duration::from_millis(200));
+    app.cx.run_until_parked();
+    let view = app.app.clone();
+    assert!(app.cx.update(|cx| view.read(cx).workspace().is_none()));
+}
+
+#[gpui_kit::test]
+fn enter_two_times_does_not_change_a_value_with_lines(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.query("update people set city = 'a' || char(10) || 'b' where id = 1");
+    app.keys("secondary-enter");
+    app.idle();
+    app.open("people");
+    app.select(0, 2);
+    app.focus_table();
+    app.keys("enter enter");
+    assert_eq!(app.change_count(), 0);
+    // The focus is in the table again.
+    app.keys("left enter secondary-a");
+    app.type_text("Zoe");
+    app.keys("enter");
+    assert_eq!(app.change_count(), 1);
+}
+
+#[gpui_kit::test]
+fn quick_reloads_show_the_rows_of_the_last_one(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.open("people");
+    for _ in 0..50 {
+        app.workspace(|workspace, window, cx| {
+            let table = workspace.active_table().unwrap();
+            for id in ["1", "3", "2"] {
+                let value = vec![("id".to_string(), Value::Number(id.into()))];
+                table.update(cx, |table, cx| table.show_rows_with(value, window, cx));
+            }
+        });
+        app.idle();
+        let (error, names) = app.workspace(|workspace, _, cx| {
+            let table = workspace.active_table().unwrap().read(cx);
+            let grid = table.grid().read(cx).delegate();
+            let names = grid.rows.iter().map(|row| row[1].display());
+            (table.error(), names.flatten().collect::<Vec<_>>())
+        });
+        assert_eq!((error, names), (None, vec!["Luis".to_string()]));
+    }
 }

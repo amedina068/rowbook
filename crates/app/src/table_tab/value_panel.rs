@@ -40,12 +40,25 @@ impl TableTab {
             self.focus(window, cx);
         }
         self.update_panel(window, cx);
+        self.show_selected_column(window, cx);
+    }
+
+    /// The panel makes the grid narrower, so the selected cell can go out of view.
+    fn show_selected_column(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_next_frame(window, |this, _, cx| {
+            this.grid.update(cx, |grid, cx| {
+                if let TableSelection::Cell(_, column) = grid.selection() {
+                    grid.scroll_to_col(column, cx);
+                }
+            });
+        });
     }
 
     /// Opens the panel and puts the cursor in it.
     pub(super) fn edit_in_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_panel = true;
         self.update_panel(window, cx);
+        self.show_selected_column(window, cx);
         if let Some(panel) = &self.panel {
             panel.input.update(cx, |input, cx| input.focus(window, cx));
         }
@@ -81,11 +94,19 @@ impl TableTab {
         let json = if is_long { None } else { indent_json(&text) };
         let is_json = json.is_some();
         let shown = json.unwrap_or_else(|| text.chars().take(MAX_CHARS).collect());
-        let input = cx.new(|cx| TextareaState::new(window, cx).default_value(shown.clone()));
+        let input = cx.new(|cx|
+            // Enter ends the edit, as in a cell. Shift-Enter adds a line.
+            TextareaState::new(window, cx)
+                .submit_on_enter(true)
+                .default_value(shown.clone()));
         let events = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
             // The number of changes is in the bar.
             InputEvent::Change => cx.notify(),
             InputEvent::Blur => this.keep_panel(window, cx),
+            InputEvent::PressEnter { .. } => {
+                this.keep_panel(window, cx);
+                this.focus(window, cx);
+            }
             _ => {}
         });
         self.panel = Some(ValuePanel {
@@ -157,7 +178,9 @@ impl TableTab {
                 .child("Select a cell to see its value."),
             Some(panel) => {
                 let mark = grid.mark(panel.row, panel.column);
-                let note = panel.note.or(mark);
+                let can_type = panel.note.is_none();
+                let hint = can_type.then_some("↵ keeps the text, ⇧↵ adds a line");
+                let note = panel.note.or(mark).or(hint);
                 v_flex()
                     .flex_1()
                     .min_h_0()

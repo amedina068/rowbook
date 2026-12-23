@@ -19,7 +19,7 @@ use tablero_core::{
 use crate::{
     form::{ConnectionForm, FormEvent},
     runtime,
-    ui::color_mark,
+    ui::{color_mark, short_text},
 };
 
 /// One database. The tables share the session `browse`. Each query has its own session, so a slow
@@ -62,6 +62,8 @@ pub struct Welcome {
     /// An error without an id is about the list, not about one connection.
     error: Option<(Option<Uuid>, SharedString)>,
     task: Option<Task<()>>,
+    /// Without a focus in the window, the Tab key has no start.
+    focus: FocusHandle,
 }
 
 impl Welcome {
@@ -78,7 +80,9 @@ impl Welcome {
             connecting: None,
             error,
             task: None,
+            focus: cx.focus_handle(),
         };
+        welcome.focus.focus(window, cx);
         // The first thing a new user needs is the form.
         if is_empty {
             welcome.open_form(None, window, cx);
@@ -97,8 +101,7 @@ impl Welcome {
             FormEvent::Cancel => {
                 this.task = None;
                 this.connecting = None;
-                this.form = None;
-                cx.notify();
+                this.close_form(window, cx);
             }
             FormEvent::Save(config, password) => {
                 this.save(config.clone(), password.clone(), window, cx);
@@ -109,6 +112,12 @@ impl Welcome {
         });
         self.error = None;
         self.form = Some((form, events));
+        cx.notify();
+    }
+
+    fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form = None;
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -149,11 +158,8 @@ impl Welcome {
                 Some(password) => runtime::run_blocking(move || secrets::save(id, &password)).await,
                 None => Ok(()),
             };
-            _ = this.update(cx, |this, cx| match result {
-                Ok(()) => {
-                    this.form = None;
-                    cx.notify();
-                }
+            _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => this.close_form(window, cx),
                 Err(error) => this.show_error(id, error.to_string(), cx),
             });
         }));
@@ -312,7 +318,7 @@ impl Welcome {
         let title = h_flex()
             .gap_2()
             .children(color_mark(config, cx))
-            .child(div().text_sm().font_medium().child(config.title()))
+            .child(short_text(config.title()).text_sm().font_medium())
             .when(config.safe_mode == SafeMode::ReadOnly, |this| {
                 this.child(
                     Icon::new(IconName::Lock)
@@ -428,6 +434,7 @@ impl Render for Welcome {
             .px_6()
             .child(content.w_full().max_w(rems(30.)));
         v_flex()
+            .track_focus(&self.focus)
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)

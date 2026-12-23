@@ -2,9 +2,27 @@
 
 use super::*;
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Target {
+    /// The text can be in any column. The user does not have to know the columns.
+    Any,
+    Column(String),
+    /// A condition in SQL.
+    Sql,
+}
+
+impl Target {
+    fn label(&self) -> String {
+        match self {
+            Self::Any => "Any column".into(),
+            Self::Column(name) => name.clone(),
+            Self::Sql => "SQL condition".into(),
+        }
+    }
+}
+
 pub(super) struct FilterRow {
-    /// `None` is a condition in SQL.
-    column: Option<String>,
+    target: Target,
     op: FilterOp,
     value: Entity<InputState>,
     /// The value of a cell. It has a type, so the filter also finds binary values. It is valid until
@@ -16,7 +34,7 @@ pub(super) struct FilterRow {
 impl TableTab {
     pub(super) fn add_filter(
         &mut self,
-        column: Option<String>,
+        target: Target,
         op: FilterOp,
         exact: Option<Value>,
         window: &mut Window,
@@ -35,7 +53,7 @@ impl TableTab {
         });
         self.show_filters = true;
         self.filters.push(FilterRow {
-            column,
+            target,
             op,
             value,
             exact,
@@ -51,11 +69,7 @@ impl TableTab {
             return cx.notify();
         }
         if self.filters.is_empty() {
-            // Most searches are for a text, so start at the first column that is not the key.
-            let info = &self.grid.read(cx).delegate().info;
-            let column = info.iter().find(|column| !column.is_key());
-            let column = column.or(info.first()).map(|column| column.name.clone());
-            self.add_filter(column, FilterOp::Contains, None, window, cx);
+            self.add_filter(Target::Any, FilterOp::Contains, None, window, cx);
         }
         if let Some(filter) = self.filters.last() {
             filter.value.update(cx, |input, cx| input.focus(window, cx));
@@ -72,43 +86,65 @@ impl TableTab {
     ) {
         self.filters.clear();
         for (column, value) in values {
-            self.add_filter(Some(column), FilterOp::Equal, Some(value), window, cx);
+            let target = Target::Column(column);
+            self.add_filter(target, FilterOp::Equal, Some(value), window, cx);
         }
         self.apply_filters(window, cx);
     }
 
     pub(super) fn apply_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let info = &self.grid.read(cx).delegate().info;
+        let columns: Vec<_> = info.iter().map(|column| column.name.clone()).collect();
         let filters = self.filters.iter().filter_map(|row| {
             let value = row.value.read(cx).value().to_string();
+            // An empty row has no effect, so the user does not have to remove it.
+            let needs_value = !matches!(row.target, Target::Column(_)) || row.op.needs_value();
             let is_exact = |exact: &&Value| exact.display().unwrap_or_default() == value;
-            match &row.column {
-                Some(column) if row.op == FilterOp::Equal => {
-                    if let Some(exact) = row.exact.as_ref().filter(is_exact) {
-                        return Some(Filter::Value {
-                            column: column.clone(),
-                            value: exact.clone(),
-                        });
-                    }
-                    (!value.is_empty()).then(|| Filter::Column {
+            let exact = row.exact.as_ref().filter(is_exact);
+            Some(match &row.target {
+                Target::Column(column) if row.op == FilterOp::Equal && exact.is_some() => {
+                    Filter::Value {
                         column: column.clone(),
-                        op: row.op,
-                        value,
-                    })
+                        value: exact?.clone(),
+                    }
                 }
-                // An empty row has no effect, so the user does not have to remove it.
-                _ if value.is_empty() && row.op.needs_value() => None,
-                Some(column) => Some(Filter::Column {
+                _ if value.is_empty() && needs_value => return None,
+                Target::Any => Filter::Any {
+                    columns: columns.clone(),
+                    value,
+                },
+                Target::Column(column) => Filter::Column {
                     column: column.clone(),
                     op: row.op,
                     value,
-                }),
-                None => Some(Filter::Raw(value)),
-            }
+                },
+                Target::Sql => Filter::Raw(value),
+            })
         });
         self.query.filters = filters.collect();
         self.forget_count();
         self.scroll_to_top(cx);
         self.reload(window, cx);
+    }
+
+    fn set_target(&mut self, index: usize, target: Target, cx: &mut Context<Self>) {
+        let info = &self.grid.read(cx).delegate().info;
+        let is_number = info
+            .iter()
+            .any(|column| target == Target::Column(column.name.clone()) && column.is_numeric());
+        let Some(filter) = self.filters.get_mut(index) else {
+            return;
+        };
+        // A person who looks for customer 57 does not want customer 157.
+        if matches!(filter.op, FilterOp::Contains | FilterOp::Equal) {
+            filter.op = if is_number {
+                FilterOp::Equal
+            } else {
+                FilterOp::Contains
+            };
+        }
+        filter.target = target;
+        cx.notify();
     }
 
     fn remove_filter(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -127,29 +163,25 @@ impl TableTab {
             let info = &self.grid.read(cx).delegate().info;
             info.iter().map(|column| column.name.clone()).collect()
         };
-        let current = row.column.clone();
-        let label = current.clone().unwrap_or("SQL condition".into());
+        let current = row.target.clone();
         let column = Button::new(("filter-column", index))
             .outline()
             .small()
-            .label(label)
+            .label(current.label())
             .dropdown_caret(true)
             .dropdown_menu({
                 let this = this.clone();
                 move |menu, _, _| {
-                    let choices = columns.iter().cloned().map(Some).chain([None]);
+                    let columns = columns.iter().cloned().map(Target::Column);
+                    let choices = [Target::Any].into_iter().chain(columns);
+                    let choices = choices.chain([Target::Sql]);
                     choices.fold(menu.scrollable(true).max_h(px(360.)), |menu, choice| {
                         let this = this.clone();
-                        let label = choice.clone().unwrap_or("SQL condition".into());
-                        let item = PopupMenuItem::new(label)
+                        let item = PopupMenuItem::new(choice.label())
                             .checked(choice == current)
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |this, cx| {
-                                    this.filters[index].column = choice.clone();
-                                    if choice.is_none() {
-                                        this.filters[index].op = FilterOp::Equal;
-                                    }
-                                    cx.notify();
+                                    this.set_target(index, choice.clone(), cx);
                                 });
                             });
                         menu.item(item)
@@ -176,6 +208,7 @@ impl TableTab {
                     menu.item(item)
                 })
             });
+        let is_column = matches!(row.target, Target::Column(_));
         let remove = Button::new(("filter-remove", index))
             .ghost()
             .small()
@@ -187,12 +220,12 @@ impl TableTab {
         h_flex()
             .gap_2()
             .child(column)
-            .when(row.column.is_some(), |this| this.child(op))
+            .when(is_column, |this| this.child(op))
             .child(
                 div()
                     .flex_1()
-                    .when(row.op.needs_value() || row.column.is_none(), |this| {
-                        this.child(Input::new(&row.value).small())
+                    .when(row.op.needs_value() || !is_column, |this| {
+                        this.child(Input::new(&row.value).small().aria_label("Value"))
                     }),
             )
             .child(remove)
@@ -211,8 +244,7 @@ impl TableTab {
             .icon(IconName::Plus)
             .label("Add filter")
             .on_click(cx.listener(|this, _, window, cx| {
-                let column = this.filters.last().and_then(|row| row.column.clone());
-                this.add_filter(column, FilterOp::Contains, None, window, cx);
+                this.add_filter(Target::Any, FilterOp::Contains, None, window, cx);
                 if let Some(filter) = this.filters.last() {
                     filter.value.update(cx, |input, cx| input.focus(window, cx));
                 }

@@ -8,8 +8,8 @@ use rusqlite::{Connection, InterruptHandle, OpenFlags, types::ValueRef};
 
 use super::{Driver, check_affected, group_foreign_keys};
 use crate::{
-    ColumnInfo, ConnectionConfig, DbObject, ForeignKey, ObjectKind, Result, ResultSet, SafeMode,
-    TableRef, Value,
+    ColumnInfo, ConnectionConfig, DbObject, Error, ForeignKey, ObjectKind, Result, ResultSet,
+    SafeMode, TableRef, Value,
 };
 
 pub struct Sqlite {
@@ -29,6 +29,9 @@ impl Sqlite {
             _ => config.database.clone(),
         };
         let connection = blocking(move || {
+            if !std::path::Path::new(&path).is_file() {
+                return Err(Error::NoFile(path));
+            }
             let flags = access | OpenFlags::SQLITE_OPEN_NO_MUTEX;
             let connection = Connection::open_with_flags(path, flags)?;
             connection.busy_timeout(Duration::from_secs(5))?;
@@ -187,7 +190,9 @@ impl Driver for Sqlite {
             let transaction = connection.transaction()?;
             for statement in &statements {
                 // `execute` does not count the rows that triggers change.
-                let affected = transaction.execute(statement, [])?;
+                let affected = transaction
+                    .execute(statement, [])
+                    .map_err(|error| Error::from(error).in_statement(statement))?;
                 check_affected(affected as u64, statement)?;
             }
             Ok(transaction.commit()?)
