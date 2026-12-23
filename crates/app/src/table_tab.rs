@@ -910,6 +910,23 @@ impl TableTab {
 
     // Pages
 
+    pub fn object(&self) -> &DbObject {
+        &self.object
+    }
+
+    /// The columns, or an empty list before the table shows its rows.
+    pub fn columns(&self, cx: &App) -> Vec<ColumnInfo> {
+        self.grid.read(cx).delegate().info.clone()
+    }
+
+    /// Other work changed the rows. The changes of the user stay.
+    pub fn rows_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.forget_count();
+        if self.change_count(cx) == 0 {
+            self.reload(window, cx);
+        }
+    }
+
     fn refresh(&mut self, _: &Refresh, window: &mut Window, cx: &mut Context<Self>) {
         if self.structure.is_some() {
             self.load_structure(window, cx);
@@ -1137,6 +1154,8 @@ impl TableTab {
                         menu.menu("Export as CSV…", Box::new(ExportCsv))
                             .menu("Export as JSON…", Box::new(ExportJson))
                             .menu("Export as SQL…", Box::new(ExportSql))
+                            .separator()
+                            .menu("Import CSV…", Box::new(ImportCsv))
                     }),
             );
         content_bar(

@@ -28,6 +28,7 @@ Rowbook has three goals:
 - Copy rows as text, CSV, JSON, or `INSERT`
 - Find a query that you ran before. The history opens the query, but it does not run it.
 - Export a full table or a full result to a CSV, JSON, or SQL file
+- Import a CSV file into a table, or run a `.sql` file, for example from `pg_dump` or `mysqldump`
 - Remote servers through SSH. Rowbook uses your keys and your `~/.ssh/config`.
 - A color for each connection, for example red for production
 - An MCP server, so an AI agent can read the databases that you share

@@ -1324,3 +1324,78 @@ fn the_history_opens_a_query_but_does_not_run_it(cx: &mut TestAppContext) {
     assert_eq!(text(&mut app), "select name from people");
     assert_eq!(count(&mut app), before);
 }
+
+impl Harness {
+    /// Chooses a file in the system dialog, and waits until the app read it.
+    fn import(&mut self, command: &str, path: &std::path::Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+        self.keys("secondary-p");
+        self.type_text(command);
+        self.keys("enter");
+        assert!(self.cx.did_prompt_for_paths(), "{command} did not ask");
+        let path = path.to_path_buf();
+        self.cx.simulate_path_prompt_response(|_| Some(vec![path]));
+        self.cx.run_until_parked();
+        self.import_ends();
+    }
+
+    fn asks(&mut self) -> bool {
+        self.workspace(|_, window, cx| window.has_active_dialog(cx))
+    }
+
+    fn import_ends(&mut self) {
+        self.wait("the import", |app, cx| {
+            let workspace = app.read(cx).workspace().unwrap();
+            !workspace.read(cx).works_with_a_file()
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn an_import_asks_before_it_changes_the_database(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    let folder = tempfile::tempdir().unwrap();
+    let csv = folder.path().join("people.csv");
+    let rows = "id,name,other\n7,Zoe,x\n";
+    app.open("people");
+    let before = app.names();
+
+    app.import("import csv", &csv, rows);
+    assert!(app.asks());
+    app.click("cancel");
+    assert_eq!(app.names(), before);
+
+    app.focus_table();
+    app.import("import csv", &csv, rows);
+    app.click("ok");
+    app.import_ends();
+    app.idle();
+    assert_eq!(app.names().last().unwrap(), "Zoe");
+
+    // A file with a fault does not come to the question.
+    app.focus_table();
+    app.import("import csv", &csv, "id,name\n8\n");
+    assert!(!app.asks());
+
+    let sql = "CREATE TABLE cities (id INT); DELETE FROM people WHERE id = 7;";
+    app.import("import a sql", &folder.path().join("dump.sql"), sql);
+    assert_eq!(app.names().last().unwrap(), "Zoe");
+    app.click("ok");
+    app.import_ends();
+    app.idle();
+    assert_eq!(app.names(), before);
+    app.open("cities");
+}
+
+#[gpui_kit::test]
+fn a_read_only_connection_does_not_import(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::ReadOnly, cx);
+    app.open("people");
+    for command in ["import csv", "import a sql"] {
+        app.focus_table();
+        app.keys("secondary-p");
+        app.type_text(command);
+        app.keys("enter");
+        assert!(!app.cx.did_prompt_for_paths());
+    }
+}

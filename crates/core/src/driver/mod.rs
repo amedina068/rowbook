@@ -11,7 +11,11 @@ use tokio::sync::Mutex;
 
 use crate::{
     ColumnInfo, ConnectionConfig, Databases, DbObject, Dialect, Error, ForeignKey, IndexInfo,
-    Result, ResultSet, SafeMode, TableRef, Value, export::FileWriter, sql, tunnel::Tunnel,
+    Result, ResultSet, SafeMode, TableRef, Value,
+    export::{FileWriter, Progress},
+    import::{CsvImport, SqlImport},
+    sql,
+    tunnel::Tunnel,
 };
 
 mod mysql;
@@ -25,7 +29,7 @@ const PING_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One session on one server.
 #[async_trait]
-trait Driver: Send + Sync {
+pub(crate) trait Driver: Send + Sync {
     async fn version(&self) -> Result<String>;
 
     async fn databases(&self) -> Result<Databases>;
@@ -42,6 +46,14 @@ trait Driver: Send + Sync {
     /// Runs one statement. Keeps a maximum of `max_rows` rows. If `stop_early` is set, it stops the
     /// server at the limit. Without it, a server driver reads the other rows and drops them.
     async fn query(&self, sql: &str, max_rows: usize, stop_early: bool) -> Result<ResultSet>;
+
+    /// Runs one statement of an import. Returns the number of warnings, which only MySQL has.
+    async fn run(&self, sql: &str) -> Result<u64>;
+
+    /// Runs `COPY ... FROM stdin` with its data.
+    async fn copy_in(&self, _sql: &str, _data: &[u8], _progress: &Progress) -> Result<()> {
+        Err(Error::Import("Only PostgreSQL has COPY.".into()))
+    }
 
     /// Runs one query and writes all its rows. Returns the number of rows.
     async fn export(&self, sql: &str, out: FileWriter) -> Result<u64>;
@@ -309,6 +321,27 @@ impl Connection {
             return Err(Error::NewSession);
         }
         let result = session.export(sql, out).await;
+        self.check(result).await
+    }
+
+    /// Adds the rows of a CSV file. If one row has a fault, no row goes to the table.
+    pub async fn import_csv(&self, import: &CsvImport, progress: &Progress) -> Result<u64> {
+        let _running = self.start();
+        let session = self.live_session().await?;
+        let commit = |on| self.committing.store(on, Ordering::SeqCst);
+        let result = import
+            .run(&*session, self.dialect(), progress, commit)
+            .await;
+        self.check(result).await
+    }
+
+    /// Runs the statements of a file. Use a connection that has no other work, because the file can
+    /// change the settings of the session.
+    pub async fn import_sql(&self, import: &SqlImport, progress: &Progress) -> Result<u64> {
+        let _running = self.start();
+        let session = self.live_session().await?;
+        let commit = |on| self.committing.store(on, Ordering::SeqCst);
+        let result = import.run(&*session, progress, commit).await;
         self.check(result).await
     }
 
