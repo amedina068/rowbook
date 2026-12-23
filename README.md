@@ -21,8 +21,42 @@ Tablero has three goals:
 - Edit cells, add rows, and delete rows. One transaction saves all the changes.
 - SQL editor with suggestions for tables, aliases, and columns
 - Queries that save themselves. Each query is a plain `.sql` file, and its first line is its name.
-- SSH tunnels that use your `~/.ssh/config`
+- A panel for long text and JSON
+- Go from a foreign key to its row
+- Copy rows as text, CSV, JSON, or `INSERT`
+- Remote servers through SSH. Tablero uses your keys and your `~/.ssh/config`.
+- A color for each connection, for example red for production
+- An MCP server, so an AI agent can read the databases that you share
 - TLS with full certificate verification, if you select it
+
+## Connect to a server
+
+Paste a URL. It can also contain an SSH server:
+
+```
+postgres://user:password@db.example.com/shop?sslmode=verify-full
+postgres+ssh://deploy@server.example.com/user:password@127.0.0.1/shop
+```
+
+In the second URL, `127.0.0.1` is the address of the database from the SSH server. You can also select a server from your `~/.ssh/config` in **More options**.
+
+Tablero signs in to SSH with your keys, not with a password. If the server is new, connect to it one time with `ssh` in a terminal. Then accept its key.
+
+## Use it with an AI agent
+
+`tablero mcp` is an [MCP](https://modelcontextprotocol.io) server. No connection is shared by default.
+
+1. Edit a connection, and open **More options**.
+2. Turn on **Let an AI agent read this database (MCP)**.
+3. Select **Copy setup command**. Run this command in a terminal to add Tablero to Claude Code.
+
+For a different agent, configure the program `/Applications/Tablero.app/Contents/MacOS/tablero` with the argument `mcp`.
+
+The agent can list the tables, describe a table, and run one read-only statement at a time. It cannot change data. It can suggest a query, which appears in your list with the title "Agent: …". The query runs only if you run it.
+
+CAUTION: The agent sends the rows that it reads to its own service. Do not share a database with private data if you do not trust this service.
+
+A read-only session cannot stop each function that a server offers. For important data, use a database role that has only the `SELECT` permission.
 
 ## Safety
 
@@ -42,6 +76,10 @@ Tablero has three goals:
 | `⌘↵` / `⌘⇧↵` | Run the statement at the cursor / all statements |
 | `⌘F` | Filter |
 | `↵` | Edit the cell |
+| `Space` | Show the full value |
+| `⌘↵` in a table | Go to the row that a foreign key names |
+| `⇧↑` / `⇧↓` | Select more rows |
+| `⌘C` | Copy the cell or the rows |
 | `⌘I` | Add a row |
 | `⌫` | Delete the row, or keep it |
 | `⌘Z` / `⌘⇧Z` | Undo / redo a change |
@@ -66,7 +104,10 @@ The tests need Docker for PostgreSQL, MySQL, and MariaDB. Without the variables,
 ```sh
 eval "$(scripts/test-databases.sh)"
 cargo test --workspace
+scripts/test-ssh.sh           # Test the SSH tunnel. This needs sshd.
 ```
+
+[qa/README.md](qa/README.md) explains how to start isolated copies of the app for manual tests.
 
 ## Design
 

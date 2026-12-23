@@ -21,7 +21,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    Connection, ConnectionConfig, ConnectionStore, Error, ResultSet, SafeMode, SavedQuery,
+    Connection, ConnectionConfig, ConnectionStore, Dialect, Error, ResultSet, SafeMode, SavedQuery,
     TableRef, config::Decision, secrets, sql,
 };
 
@@ -351,7 +351,11 @@ impl Server {
         {
             return Ok(session.clone());
         }
-        let password = (self.load_password)(config.id).map_err(text)?;
+        // A file has no password, so the keychain does not have to be available.
+        let password = match config.dialect {
+            Dialect::Sqlite => None,
+            _ => (self.load_password)(config.id).map_err(text)?,
+        };
         let session = Connection::closed(&config, password.as_deref());
         self.sessions.insert(config.id, (settings, session.clone()));
         Ok(session)
@@ -641,7 +645,6 @@ pub fn run() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Dialect;
 
     struct Client {
         folder: tempfile::TempDir,
@@ -687,7 +690,10 @@ mod tests {
                 .iter()
                 .map(|message| format!("{message}\n"))
                 .collect::<String>();
-            let server = Server::with_passwords(self.store.clone(), Box::new(|_| Ok(None)));
+            let server = Server::with_passwords(
+                self.store.clone(),
+                Box::new(|_| panic!("SQLite has no password")),
+            );
             let mut output = Vec::new();
             let input = std::io::Cursor::new(input.into_bytes());
             server.serve(input, &mut output).await.unwrap();

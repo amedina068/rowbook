@@ -19,6 +19,7 @@ done
 iconutil -c icns dist/icon.iconset -o "$app/Contents/Resources/icon.icns"
 cp target/release/tablero "$app/Contents/MacOS/tablero"
 cp LICENSE "$app/Contents/Resources/LICENSE"
+python3 scripts/third-party-licenses.py >"$app/Contents/Resources/THIRD-PARTY-LICENSES.txt"
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

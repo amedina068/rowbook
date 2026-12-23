@@ -15,6 +15,7 @@ pub(super) struct ValuePanel {
     input: Entity<TextareaState>,
     /// The text before the user changes it.
     shown: String,
+    is_json: bool,
     /// A reason that the user cannot change the value here.
     note: Option<&'static str>,
     _events: Subscription,
@@ -77,11 +78,9 @@ impl TableTab {
         } else {
             None
         };
-        let shown = if is_long {
-            text.chars().take(MAX_CHARS).collect()
-        } else {
-            indent_json(&text).unwrap_or(text)
-        };
+        let json = if is_long { None } else { indent_json(&text) };
+        let is_json = json.is_some();
+        let shown = json.unwrap_or_else(|| text.chars().take(MAX_CHARS).collect());
         let input = cx.new(|cx| TextareaState::new(window, cx).default_value(shown.clone()));
         let events = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
             // The number of changes is in the bar.
@@ -94,6 +93,7 @@ impl TableTab {
             column,
             input,
             shown,
+            is_json,
             note,
             _events: events,
         });
@@ -170,13 +170,20 @@ impl TableTab {
                             .child(note)
                     }))
                     .child(
-                        div().flex_1().min_h_0().px_1().child(
-                            Textarea::new(&panel.input)
-                                .h(relative(1.))
-                                .appearance(false)
-                                .readonly(panel.note.is_some())
-                                .aria_label("Value"),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .px_1()
+                            .when(panel.is_json, |this| {
+                                this.font_family(theme.mono_font_family.clone())
+                            })
+                            .child(
+                                Textarea::new(&panel.input)
+                                    .h(relative(1.))
+                                    .appearance(false)
+                                    .readonly(panel.note.is_some())
+                                    .aria_label("Value"),
+                            ),
                     )
             }
         };

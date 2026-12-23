@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Starts one isolated copy of the app in a headless compositor. Prints its facts as JSON.
-# Usage: qa/up.sh <name>
+# Usage: qa/up.sh <name> [settings folder to copy]
 set -euo pipefail
 
 name=${1:?usage: qa/up.sh <name>}
@@ -12,6 +12,7 @@ size=${SIZE:-1200x780}
 [[ -e $root ]] && { echo "$root exists. Run qa/down.sh $name first." >&2; exit 1; }
 mkdir -p "$root/config" "$root/run"
 chmod 700 "$root/run"
+[[ -n ${2:-} ]] && cp -r "$2/." "$root/config/"
 python3 -I "$repo/qa/demo.py" "$root/shop.db"
 
 env -u DISPLAY -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$root/run" "$weston" \
