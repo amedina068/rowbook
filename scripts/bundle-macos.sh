@@ -11,10 +11,14 @@ cargo build --release --locked -p rowbook
 
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist/icon.iconset
 for size in 16 32 128 256 512; do
-  double=$((size * 2))
-  sips -z $size $size assets/icon.png --out "dist/icon.iconset/icon_${size}x${size}.png" >/dev/null
-  sips -z $double $double assets/icon.png \
-    --out "dist/icon.iconset/icon_${size}x${size}@2x.png" >/dev/null
+  for scale in 1 2; do
+    pixels=$((size * scale))
+    suffix=$([ "$scale" = 2 ] && echo "@2x" || true)
+    # The full drawing has too much detail for 16 and 32 pixels.
+    source=$([ "$pixels" -le 32 ] && echo assets/icon-small.png || echo assets/icon.png)
+    sips -z $pixels $pixels "$source" \
+      --out "dist/icon.iconset/icon_${size}x${size}${suffix}.png" >/dev/null
+  done
 done
 iconutil -c icns dist/icon.iconset -o "$app/Contents/Resources/icon.icns"
 cp "${CARGO_TARGET_DIR:-target}/release/rowbook" "$app/Contents/MacOS/rowbook"
