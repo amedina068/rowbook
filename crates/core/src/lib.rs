@@ -1,5 +1,6 @@
-//! Core of Tablero: drivers, SQL generation, and staged changes. This crate has no UI code.
+//! Core of Rowbook: drivers, SQL generation, and staged changes. This crate has no UI code.
 
+pub mod agents;
 pub mod changes;
 pub mod config;
 pub mod driver;

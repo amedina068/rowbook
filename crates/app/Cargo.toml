@@ -1,5 +1,5 @@
 [package]
-name = "tablero"
+name = "rowbook"
 description = "Native database client for macOS."
 version.workspace = true
 edition.workspace = true
@@ -10,7 +10,7 @@ license.workspace = true
 driver = ["gpui-kit/driver"]
 
 [dependencies]
-tablero-core.workspace = true
+rowbook-core.workspace = true
 gpui-kit = { version = "=1.1.0", features = ["tree-sitter-sql"] }
 lsp-types = "0.97"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }

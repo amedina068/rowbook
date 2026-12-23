@@ -11,12 +11,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tablero_core::{
+use rowbook_core::{
     Connection, ConnectionConfig, ConnectionStore, Databases, Dialect, Result, SafeMode, Uuid,
     connect, secrets,
 };
 
 use crate::{
+    actions::ConnectAgents,
     form::{ConnectionForm, FormEvent},
     runtime,
     ui::{color_mark, short_text},
@@ -71,7 +72,11 @@ impl Session {
         };
         if is_server && session.config.name.trim().is_empty() {
             // The name of the database is not a good title, because the user can change to another.
-            session.config.name = session.config.host.clone();
+            session.config.name = format!(
+                "{} on {}",
+                session.config.dialect.label(),
+                session.config.host
+            );
         }
         if !session.chooses_database {
             return Ok(session);
@@ -124,6 +129,26 @@ pub struct Welcome {
     task: Option<Task<()>>,
     /// Without a focus in the window, the Tab key has no start.
     focus: FocusHandle,
+}
+
+/// `true` if the saved password must get a new place, because the user changed the server.
+fn moves_password(old: &ConnectionConfig, new: &ConnectionConfig) -> bool {
+    old.dialect != Dialect::Sqlite && new.dialect != Dialect::Sqlite && !secrets::is_same(old, new)
+}
+
+/// Saves the password for the new server, and removes the one of the old server.
+fn save_password(
+    old: Option<&ConnectionConfig>,
+    new: &ConnectionConfig,
+    password: Option<String>,
+) -> Result<()> {
+    if let Some(password) = password {
+        secrets::save(new, &password)?;
+    }
+    match old {
+        Some(old) if moves_password(old, new) => secrets::remove(old),
+        _ => Ok(()),
+    }
 }
 
 impl Welcome {
@@ -194,7 +219,17 @@ impl Welcome {
         // Read the file again, because a second window can change it.
         let mut connections = self.store.load()?;
         match connections.iter_mut().find(|item| item.id == config.id) {
-            Some(item) => *item = config.clone(),
+            // Only the dialog for the agents changes this access. The form can have an old value.
+            Some(item) => {
+                // The user shared one database. A different one needs a new decision.
+                let agent_access = item.agent_access
+                    && secrets::is_same(item, config)
+                    && item.database == config.database;
+                *item = ConnectionConfig {
+                    agent_access,
+                    ..config.clone()
+                };
+            }
             None => connections.push(config.clone()),
         }
         self.store.save(&connections)?;
@@ -210,19 +245,29 @@ impl Welcome {
         cx: &mut Context<Self>,
     ) {
         let id = config.id;
+        let old = self.saved(id);
         if let Err(error) = self.store_config(&config) {
             return self.show_error(id, error.to_string(), cx);
         }
         self.task = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = match password {
-                Some(password) => runtime::run_blocking(move || secrets::save(id, &password)).await,
-                None => Ok(()),
-            };
+            let result = runtime::run_blocking(move || {
+                let password = match (password, &old) {
+                    (None, Some(old)) if moves_password(old, &config) => secrets::load(old)?,
+                    (password, _) => password,
+                };
+                save_password(old.as_ref(), &config, password)
+            })
+            .await;
             _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(()) => this.close_form(window, cx),
                 Err(error) => this.show_error(id, error.to_string(), cx),
             });
         }));
+    }
+
+    /// The connection before the user changed it in the form.
+    fn saved(&self, id: Uuid) -> Option<ConnectionConfig> {
+        self.connections.iter().find(|item| item.id == id).cloned()
     }
 
     /// Opens the connection. Saves it only if the server accepts it.
@@ -235,18 +280,23 @@ impl Welcome {
     ) {
         let id = config.id;
         let last = self.store.queries(id).last_database();
+        let old = self.saved(id);
         self.connecting = Some(id);
         self.error = None;
         cx.notify();
         // A new task replaces the old one, so only the last click has an effect.
         self.task = Some(cx.spawn_in(window, async move |this, cx| {
-            let changed = new_password.is_some();
+            let changed = new_password.is_some()
+                || old.as_ref().is_some_and(|old| moves_password(old, &config));
             let is_file = config.dialect == Dialect::Sqlite;
             let stored = match new_password {
                 Some(password) => Ok(Some(password)),
                 // A file has no password, so do not ask for access to the keychain.
                 None if is_file => Ok(None),
-                None => runtime::run_blocking(move || secrets::load(id)).await,
+                None => {
+                    let source = old.clone().unwrap_or_else(|| config.clone());
+                    runtime::run_blocking(move || secrets::load(&source)).await
+                }
             };
             // Without a keychain, a connection that has no password can still work.
             let (password, keychain_error) = match stored {
@@ -267,16 +317,22 @@ impl Welcome {
                 }
             };
             let saved = match password.filter(|_| changed) {
-                Some(password) => runtime::run_blocking(move || secrets::save(id, &password)).await,
+                Some(password) => {
+                    let config = saved_config.clone();
+                    runtime::run_blocking(move || {
+                        save_password(old.as_ref(), &config, Some(password))
+                    })
+                    .await
+                }
                 None => Ok(()),
             };
             _ = this.update_in(cx, |this, window, cx| {
                 if let Err(error) = this.store_config(&saved_config) {
-                    let message = format!("Tablero did not save the connection. {error}");
+                    let message = format!("Rowbook did not save the connection. {error}");
                     window.push_notification(message, cx);
                 }
                 if let Err(error) = saved {
-                    let message = format!("Tablero did not save the password. {error}");
+                    let message = format!("Rowbook did not save the password. {error}");
                     window.push_notification(message, cx);
                 }
                 cx.emit(Connected(session));
@@ -284,7 +340,8 @@ impl Welcome {
         }));
     }
 
-    fn remove(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    fn remove(&mut self, config: ConnectionConfig, cx: &mut Context<Self>) {
+        let id = config.id;
         let result = self.store.load().and_then(|mut connections| {
             connections.retain(|item| item.id != id);
             self.store.save(&connections)?;
@@ -297,7 +354,7 @@ impl Welcome {
         }
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = runtime::run_blocking(move || secrets::remove(id)).await;
+            let result = runtime::run_blocking(move || secrets::remove(&config)).await;
             if let Err(error) = result {
                 _ = this.update(cx, |this, cx| {
                     this.error = Some((None, error.to_string().into()));
@@ -316,7 +373,7 @@ impl Welcome {
     ) {
         let this = cx.entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let (this, id) = (this.clone(), config.id);
+            let (this, config) = (this.clone(), config.clone());
             alert
                 .title(format!("Remove “{}”?", config.title()))
                 .description(
@@ -327,7 +384,7 @@ impl Welcome {
                 .ok_text("Remove")
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, _, cx| {
-                    this.update(cx, |this, cx| this.remove(id, cx));
+                    this.update(cx, |this, cx| this.remove(config.clone(), cx));
                     true
                 })
         });
@@ -481,6 +538,19 @@ impl Welcome {
                 )
             })
             .child(v_flex().gap_0p5().children(rows))
+            .child(
+                // The icon aligns with the icons of the connections.
+                h_flex().pl(px(6.)).child(
+                    Button::new("connect-agents")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Sparkles)
+                        .label(crate::connect::TITLE)
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(ConnectAgents), cx);
+                        }),
+                ),
+            )
     }
 }
 

@@ -2,12 +2,13 @@
 
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::{WindowExt as _, table::TableSelection};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, Focusable as _, SharedString,
     TestAppContext, VisualTestContext, Window, WindowOptions,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
-use tablero_core::{
+use rowbook_core::{
     ConnectionConfig, ConnectionStore, Dialect, SafeMode, SavedQuery, Value, connect,
 };
 use tempfile::TempDir;
@@ -234,7 +235,7 @@ impl Harness {
             let driver = connect(&config, None).await.unwrap();
             let rows = driver.query(sql, 100).await.unwrap().rows;
             let text =
-                |row: Vec<tablero_core::Value>| row.iter().map(|value| value.display()).collect();
+                |row: Vec<rowbook_core::Value>| row.iter().map(|value| value.display()).collect();
             rows.into_iter().map(text).collect()
         })
     }
@@ -311,7 +312,7 @@ fn a_failed_save_changes_nothing_and_keeps_the_edits(cx: &mut TestAppContext) {
     app.keys("enter");
     app.type_text("2");
     app.keys("enter secondary-s");
-    // Tablero shows the SQL of a save also on a connection that does not ask for other SQL.
+    // Rowbook shows the SQL of a save also on a connection that does not ask for other SQL.
     assert!(app.has("Cancel"));
     app.click("ok");
     app.idle();
@@ -390,9 +391,7 @@ fn a_foreign_key_opens_its_row(cx: &mut TestAppContext) {
     );
     app.keys("secondary-shift-enter");
     app.idle();
-    app.keys("secondary-p");
-    app.type_text("Reload");
-    app.keys("enter");
+    // The list shows a new table without a command.
     app.wait("the new table", |app, cx| {
         let objects = app.read(cx).workspace().unwrap().read(cx).objects();
         objects.iter().any(|object| object.table.name == "visits")
@@ -923,13 +922,23 @@ fn a_query_of_an_agent_always_asks_before_it_changes_data(cx: &mut TestAppContex
     assert!(app.summaries().is_empty());
     app.click("cancel");
     assert_eq!(app.names(), ["Ana", "Luis", "Eva"]);
+
+    // A function can change data also in a SELECT. A read of a table does not ask.
+    app.query("-- Agent: Archive\nselect archive_report()");
+    app.keys("secondary-enter");
+    assert!(app.summaries().is_empty());
+    app.click("cancel");
+    app.query("-- Agent: Names\nselect name from people");
+    app.keys("secondary-enter");
+    app.idle();
+    assert_eq!(app.summaries().len(), 1);
 }
 
 /// The user connects without a database, chooses one, writes a query, and changes to another one.
 #[gpui_kit::test]
 fn a_query_runs_in_the_database_that_the_user_chose(cx: &mut TestAppContext) {
-    let Ok(url) = std::env::var("TABLERO_TEST_MYSQL") else {
-        eprintln!("TABLERO_TEST_MYSQL is not set. The test did not run.");
+    let Ok(url) = std::env::var("ROWBOOK_TEST_MYSQL") else {
+        eprintln!("ROWBOOK_TEST_MYSQL is not set. The test did not run.");
         return;
     };
     let (mut config, password) = ConnectionConfig::from_url(&url).unwrap();
@@ -972,7 +981,7 @@ fn a_query_runs_in_the_database_that_the_user_chose(cx: &mut TestAppContext) {
     });
     // A list with the tables of all databases looks as if one is open.
     assert!(app.workspace(|workspace, _, _| workspace.objects().is_empty()));
-    assert!(app.has("Database: Choose a database"));
+    assert!(!app.has("New query"));
 
     let choose = |app: &mut Harness, name: &str| {
         app.keys("secondary-k");
@@ -1016,11 +1025,17 @@ fn a_query_runs_in_the_database_that_the_user_chose(cx: &mut TestAppContext) {
     app.focus_table();
     app.keys("backspace");
     app.workspace(|workspace, window, cx| workspace.switch_database(first.clone(), window, cx));
+    // The review opens before the other database does. It must not stay open.
+    app.keys("secondary-s");
     app.wait("the question", |app, cx| {
         app.read(cx).workspace().unwrap().read(cx).is_ready()
     });
     app.click("cancel");
     assert_eq!(app.change_count(), 1);
+    let has_dialog = app
+        .cx
+        .update_window(app.window, |_, window, cx| window.has_active_dialog(cx));
+    assert!(!has_dialog.unwrap());
 
     // The next start opens the last database.
     let store = ConnectionStore::new(app.folder.path().join("connections.json"));
@@ -1032,4 +1047,106 @@ fn a_query_runs_in_the_database_that_the_user_chose(cx: &mut TestAppContext) {
     run([&first, &second]
         .map(|name| format!("drop database {name}"))
         .into());
+}
+
+/// `USE` in a query must not make the app show one database and write to another.
+#[gpui_kit::test]
+fn a_query_shows_the_database_that_use_opened(cx: &mut TestAppContext) {
+    let Ok(url) = std::env::var("ROWBOOK_TEST_MYSQL") else {
+        eprintln!("ROWBOOK_TEST_MYSQL is not set. The test did not run.");
+        return;
+    };
+    let (mut config, password) = ConnectionConfig::from_url(&url).unwrap();
+    config.safe_mode = SafeMode::ConfirmWrites;
+    let other = "information_schema";
+    let mut app = Harness::new(SafeMode::Off, cx);
+    let view = app.app.clone();
+    let session = block(Session::open(config, password, None)).ok().unwrap();
+    app.cx
+        .update_window(app.window, |_, window, cx| {
+            view.update(cx, |view, cx| view.open_workspace(session, window, cx));
+        })
+        .unwrap();
+    // No question appears, because `USE` changes no data.
+    app.query(&format!("use {other}"));
+    app.keys("secondary-enter");
+    app.idle();
+    let used = app.workspace(|workspace, _, cx| {
+        let query = workspace.active_query().unwrap();
+        query.read(cx).other_database()
+    });
+    assert_eq!(used.as_deref(), Some(other));
+}
+
+#[gpui_kit::test]
+fn a_table_from_the_list_shows_all_rows_after_a_link(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.open("people");
+    let link = vec![("id".to_string(), rowbook_core::Value::Number("2".into()))];
+    app.workspace(|workspace, window, cx| {
+        let table = workspace.active_table().unwrap();
+        table.update(cx, |table, cx| table.show_rows_with(link, window, cx));
+    });
+    app.idle();
+    let rows = |app: &mut Harness| {
+        app.workspace(|workspace, _, cx| {
+            let grid = workspace.active_table().unwrap().read(cx).grid();
+            grid.read(cx).delegate().rows.len()
+        })
+    };
+    assert_eq!(rows(&mut app), 1);
+    app.keys("secondary-p");
+    app.type_text("people");
+    app.keys("enter");
+    app.idle();
+    assert_eq!(rows(&mut app), 3);
+}
+
+#[gpui_kit::test]
+fn tab_keeps_the_text_and_goes_to_the_next_cell(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.open("people");
+    app.select(0, 1);
+    app.focus_table();
+    app.keys("enter");
+    app.type_text("Ada");
+    app.keys("tab");
+    assert_eq!(app.change_count(), 1);
+    let selection = app.workspace(|workspace, _, cx| {
+        let grid = workspace.active_table().unwrap().read(cx).grid();
+        grid.read(cx).selection()
+    });
+    assert!(matches!(selection, TableSelection::Cell(0, 2)));
+}
+
+#[gpui_kit::test]
+fn the_user_shares_a_database_with_an_agent(cx: &mut TestAppContext) {
+    use rowbook_core::agents::{Agent, Agents, Status};
+
+    let mut app = Harness::new(SafeMode::Off, cx);
+    let home = tempfile::tempdir().unwrap();
+    let folder = "Library/Application Support/Claude";
+    std::fs::create_dir_all(home.path().join(folder)).unwrap();
+    std::fs::create_dir_all(home.path().join(".config/Claude")).unwrap();
+    let agents = Agents::new(
+        home.path(),
+        "/Applications/Rowbook.app/Contents/MacOS/rowbook",
+    );
+    let store = rowbook_core::ConnectionStore::new(home.path().join("connections.json"));
+    let config = ConnectionConfig::new(rowbook_core::Dialect::Sqlite);
+    let id = config.id;
+    store.save(&[config]).unwrap();
+    app.cx
+        .update_window(app.window, |_, window, cx| {
+            crate::connect::open(store.clone(), agents.clone(), window, cx);
+        })
+        .unwrap();
+    app.click("Claude");
+    assert_eq!(agents.status(Agent::Claude), Status::Connected);
+    app.click(format!("share-{id}"));
+    assert!(store.load().unwrap()[0].agent_access);
+    app.click(format!("share-{id}"));
+    assert!(!store.load().unwrap()[0].agent_access);
+    app.click("Claude");
+    assert_eq!(agents.status(Agent::Claude), Status::Disconnected);
 }

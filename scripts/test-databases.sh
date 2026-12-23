@@ -5,6 +5,6 @@ set -euo pipefail
 
 docker compose -f "$(dirname "$0")/test-databases.yml" up -d --wait >&2
 
-echo 'export TABLERO_TEST_POSTGRES=postgres://postgres:tablero@127.0.0.1:55432/postgres'
-echo 'export TABLERO_TEST_MYSQL=mysql://root:tablero@127.0.0.1:53306/tablero'
-echo 'export TABLERO_TEST_MARIADB=mysql://root:tablero@127.0.0.1:53307/tablero'
+echo 'export ROWBOOK_TEST_POSTGRES=postgres://postgres:rowbook@127.0.0.1:55432/postgres'
+echo 'export ROWBOOK_TEST_MYSQL=mysql://root:rowbook@127.0.0.1:53306/rowbook'
+echo 'export ROWBOOK_TEST_MARIADB=mysql://root:rowbook@127.0.0.1:53307/rowbook'

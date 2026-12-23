@@ -2,7 +2,7 @@
 //! the grid.
 
 use gpui_kit::component::input::{Textarea, TextareaState};
-use tablero_core::export::indent_json;
+use rowbook_core::export::indent_json;
 
 use super::*;
 
@@ -85,7 +85,9 @@ impl TableTab {
         } else if grid.can_edit(row, column) {
             None
         } else if matches!(grid.value(row, column), Some(Value::Blob(_))) {
-            Some("Binary value. Tablero does not change it.")
+            Some("Binary value. Rowbook does not change it.")
+        } else if grid.info[column].generated {
+            Some("The database generates this value.")
         } else if grid.changes.is_deleted(row) {
             Some("The save deletes this row.")
         } else {

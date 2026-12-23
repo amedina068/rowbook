@@ -6513,6 +6513,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "rowbook"
+version = "0.1.0"
+dependencies = [
+ "gpui-kit",
+ "lsp-types",
+ "rowbook-core",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "rowbook-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "keyring",
+ "mysql_async",
+ "percent-encoding",
+ "rusqlite",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
+ "toml_edit 0.25.22+spec-1.1.0",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "roxmltree"
 version = "0.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7447,40 +7482,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tablero"
-version = "0.1.0"
-dependencies = [
- "gpui-kit",
- "lsp-types",
- "tablero-core",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "tablero-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures-util",
- "keyring",
- "mysql_async",
- "percent-encoding",
- "rusqlite",
- "rustls",
- "rustls-native-certs",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-postgres",
- "tokio-postgres-rustls",
- "url",
- "uuid",
-]
-
-[[package]]
 name = "taffy"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7882,6 +7883,7 @@ dependencies = [
  "indexmap",
  "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
+ "toml_writer",
  "winnow 1.0.5",
 ]
 

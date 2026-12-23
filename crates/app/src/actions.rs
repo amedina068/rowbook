@@ -2,12 +2,14 @@ use gpui_kit::component::input;
 use gpui_kit::{Action, App, KeyBinding, Menu, MenuItem, actions};
 
 actions!(
-    tablero,
+    rowbook,
     [
         About,
         AddRow,
         CancelEdit,
+        ClearFilters,
         CloseWindow,
+        ConnectAgents,
         CopyCell,
         CopyCsv,
         CopyInserts,
@@ -15,6 +17,8 @@ actions!(
         DeleteQuery,
         DeleteRow,
         EditCell,
+        EditNext,
+        EditPrevious,
         Find,
         FocusSearch,
         FollowKey,
@@ -94,10 +98,13 @@ pub fn init(cx: &mut App) {
         bind("shift-up", RangeUp, Some("Grid > DataTable")),
         bind("shift-down", RangeDown, Some("Grid > DataTable")),
         bind("escape", CancelEdit, Some("ValuePanel > Input")),
+        bind("escape", ClearFilters, Some("Filters > Input")),
         bind("enter", EditCell, Some("Grid")),
         bind("backspace", DeleteRow, Some("Grid")),
         bind("delete", DeleteRow, Some("Grid")),
         bind("escape", CancelEdit, Some("CellEditor > Input")),
+        bind("tab", EditNext, Some("CellEditor > Input")),
+        bind("shift-tab", EditPrevious, Some("CellEditor > Input")),
         bind("secondary-enter", RunQuery, Some("QueryTab")),
         bind("secondary-enter", RunQuery, Some("QueryTab > Input")),
         bind("secondary-shift-enter", RunAll, Some("QueryTab")),
@@ -110,17 +117,17 @@ pub fn init(cx: &mut App) {
     };
     cx.set_menus(vec![
         menu(
-            "Tablero",
+            "Rowbook",
             vec![
-                MenuItem::action("About Tablero", About),
+                MenuItem::action("About Rowbook", About),
                 MenuItem::separator(),
                 MenuItem::action("Switch Light / Dark", ToggleTheme),
                 MenuItem::separator(),
-                MenuItem::action("Hide Tablero", Hide),
+                MenuItem::action("Hide Rowbook", Hide),
                 MenuItem::action("Hide Others", HideOthers),
                 MenuItem::action("Show All", ShowAll),
                 MenuItem::separator(),
-                MenuItem::action("Quit Tablero", Quit),
+                MenuItem::action("Quit Rowbook", Quit),
             ],
         ),
         menu(
@@ -133,6 +140,8 @@ pub fn init(cx: &mut App) {
                 MenuItem::action("Close Window", CloseWindow),
                 MenuItem::action("Switch Database", SwitchDatabase),
                 MenuItem::action("Switch Connection", SwitchConnection),
+                MenuItem::separator(),
+                MenuItem::action("Connect Claude or ChatGPT…", ConnectAgents),
             ],
         ),
         menu(

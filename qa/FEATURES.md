@@ -23,6 +23,7 @@ On Linux, use `Ctrl` where this file says `⌘`. The demo database is a shop wit
 3. Select **SQL**, write a query without a database name, and run it. It uses this database.
 4. Press `⌘K`, type a part of another name, and press `↵`. The query stays open and now uses the other database.
 5. Edit a cell and do not save it. Change to another database. The app asks first.
+6. In MySQL, run `use other_database` in a query. The bar shows **Uses other_database**, and each question shows it also.
 
 ## F-03 Read a table
 
@@ -38,6 +39,7 @@ On Linux, use `Ctrl` where this file says `⌘`. The demo database is a shop wit
 2. Select a column and an operator, and type a value. Press `↵`.
 3. Add a second filter. Remove both.
 4. Right-click a cell. Select **Show only this value**.
+5. Press `Esc` in the filter. All rows appear, and the table has the focus.
 
 ## F-05 Change data
 
@@ -82,8 +84,8 @@ On Linux, use `Ctrl` where this file says `⌘`. The demo database is a shop wit
 
 ## F-11 Agent access (MCP)
 
-1. Edit a connection. In **More options**, turn on the agent access, and save.
-2. Run the app with `TABLERO_CONFIG_DIR=<config>` and the argument `mcp`. It speaks JSON-RPC on stdin and stdout.
+1. Go back to the list of connections. Select **Connect Claude or ChatGPT**, and turn on the switch of a connection.
+2. Run the app with `ROWBOOK_CONFIG_DIR=<config>` and the argument `mcp`. It speaks JSON-RPC on stdin and stdout.
 3. The tools are `list_connections`, `list_tables`, `describe_table`, `run_query`, and `suggest_query`.
 4. `run_query` reads rows, and it refuses each change.
 5. `suggest_query` adds a query to the list in the app. The query does not run.

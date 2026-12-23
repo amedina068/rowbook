@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Builds dist/Tablero.app for the processor of this Mac. The signature is local (ad hoc), so
+# Builds dist/Rowbook.app for the processor of this Mac. The signature is local (ad hoc), so
 # macOS asks for approval on other computers.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-app=dist/Tablero.app
+app=dist/Rowbook.app
 export MACOSX_DEPLOYMENT_TARGET=12.0
-cargo build --release --locked -p tablero
+cargo build --release --locked -p rowbook
 
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist/icon.iconset
 for size in 16 32 128 256 512; do
@@ -17,7 +17,7 @@ for size in 16 32 128 256 512; do
     --out "dist/icon.iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns dist/icon.iconset -o "$app/Contents/Resources/icon.icns"
-cp target/release/tablero "$app/Contents/MacOS/tablero"
+cp "${CARGO_TARGET_DIR:-target}/release/rowbook" "$app/Contents/MacOS/rowbook"
 cp LICENSE "$app/Contents/Resources/LICENSE"
 python3 scripts/third-party-licenses.py >"$app/Contents/Resources/THIRD-PARTY-LICENSES.txt"
 
@@ -26,10 +26,10 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Tablero</string>
-  <key>CFBundleDisplayName</key><string>Tablero</string>
-  <key>CFBundleIdentifier</key><string>dev.tablero.app</string>
-  <key>CFBundleExecutable</key><string>tablero</string>
+  <key>CFBundleName</key><string>Rowbook</string>
+  <key>CFBundleDisplayName</key><string>Rowbook</string>
+  <key>CFBundleIdentifier</key><string>dev.rowbook.app</string>
+  <key>CFBundleExecutable</key><string>rowbook</string>
   <key>CFBundleIconFile</key><string>icon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>

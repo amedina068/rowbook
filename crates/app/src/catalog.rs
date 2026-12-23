@@ -9,7 +9,7 @@ use std::{
 use gpui_kit::component::input::{CompletionProvider, Rope};
 use gpui_kit::{App, Task, Window};
 use lsp_types::{CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse};
-use tablero_core::{ColumnInfo, DbObject, Dialect, TableRef, sql::ends_in_comment_or_text};
+use rowbook_core::{ColumnInfo, DbObject, Dialect, TableRef, sql::ends_in_comment_or_text};
 
 const KEYWORDS: &[&str] = &[
     "SELECT",
@@ -243,7 +243,7 @@ impl CompletionProvider for Completions {
 
 #[cfg(test)]
 mod tests {
-    use tablero_core::ObjectKind;
+    use rowbook_core::ObjectKind;
 
     use super::*;
 
@@ -255,6 +255,7 @@ mod tests {
             nullable: true,
             default: None,
             primary_key: None,
+            generated: false,
         };
         Catalog {
             objects: ["users", "orders"]

@@ -1,11 +1,11 @@
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tablero_core::ConnectionStore;
+use rowbook_core::{ConnectionStore, agents::Agents};
 
 use crate::{
-    actions::{About, CloseWindow, Minimize},
-    theme,
+    actions::{About, CloseWindow, ConnectAgents, Minimize},
+    connect, theme,
     welcome::{Connected, Session, Welcome},
     workspace::{Closed, Switched, Workspace},
 };
@@ -17,6 +17,7 @@ enum Screen {
 
 pub struct AppView {
     store: ConnectionStore,
+    agents: Agents,
     screen: Screen,
     _screen_events: Vec<Subscription>,
     _appearance: Subscription,
@@ -57,6 +58,7 @@ impl AppView {
         });
         Self {
             store,
+            agents: Agents::of_this_computer(),
             screen,
             _screen_events: events,
             _appearance: cx.observe_window_appearance(window, |_, window, cx| {
@@ -144,9 +146,12 @@ impl Render for AppView {
             .size_full()
             .on_action(cx.listener(Self::close))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
+            .on_action(cx.listener(|this, _: &ConnectAgents, window, cx| {
+                connect::open(this.store.clone(), this.agents.clone(), window, cx);
+            }))
             .on_action(|_: &About, window, cx| {
                 window.open_alert_dialog(cx, |alert, _, _| {
-                    alert.title("Tablero").description(concat!(
+                    alert.title("Rowbook").description(concat!(
                         "Version ",
                         env!("CARGO_PKG_VERSION"),
                         ". A simple database client. Open source, Apache-2.0."

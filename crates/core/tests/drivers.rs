@@ -1,11 +1,11 @@
 //! Does the same test on each database. The server tests need a URL in the environment:
-//! `TABLERO_TEST_POSTGRES`, `TABLERO_TEST_MYSQL`, `TABLERO_TEST_MARIADB`. Without it, they stop.
+//! `ROWBOOK_TEST_POSTGRES`, `ROWBOOK_TEST_MYSQL`, `ROWBOOK_TEST_MARIADB`. Without it, they stop.
 
 use std::{sync::Arc, time::Duration};
 
 use tokio::io::AsyncWriteExt as _;
 
-use tablero_core::{
+use rowbook_core::{
     ChangeSet, Connection, ConnectionConfig, ConnectionStore, Dialect, Error, Filter, FilterOp,
     NewValue, ObjectKind, SafeMode, Sort, SshConfig, TableQuery, TableRef, TlsMode, Uuid, Value,
     connect, mcp::Server,
@@ -27,7 +27,7 @@ impl Target {
         Some(Self { config, password })
     }
 
-    async fn connect(&self) -> tablero_core::Result<Arc<Connection>> {
+    async fn connect(&self) -> rowbook_core::Result<Arc<Connection>> {
         connect(&self.config, self.password.as_deref()).await
     }
 }
@@ -40,7 +40,6 @@ async fn contract(target: Target) {
     let db = target.connect().await.unwrap();
     let dialect = db.dialect();
     assert!(db.version().await.unwrap().contains('.'));
-
     // The name needs quotes, and it is different for each run.
     let name = format!("Users {}", Uuid::new_v4().simple());
     let quoted = dialect.quote_ident(&name);
@@ -200,7 +199,7 @@ async fn contract(target: Target) {
     assert!(db.query(&insert, 9).await.is_err());
 }
 
-/// The server must refuse a text with two statements, also if the scanner of Tablero is wrong.
+/// The server must refuse a text with two statements, also if the scanner of Rowbook is wrong.
 async fn one_statement_for_each_request(target: Target) {
     let db = target.connect().await.unwrap();
     let name = format!("guard_{}", Uuid::new_v4().simple());
@@ -320,12 +319,15 @@ async fn opens_again(target: Target) {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(db.version().await.unwrap().contains('.'));
 
+    // The first statement can have changed the session, so the user must know that it is new.
+    assert!(matches!(db.query(own, 1).await, Err(Error::NewSession)));
+
     let id = db.query(own, 1).await.unwrap().rows[0][0]
         .display()
         .unwrap();
     admin.query(&kill(&id), 1).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    // Tablero does not run a statement of the user a second time.
+    // Rowbook does not run a statement of the user a second time.
     assert!(matches!(
         db.query("SELECT 1", 1).await,
         Err(Error::ConnectionLost)
@@ -389,6 +391,7 @@ async fn agent(target: Target) {
         ),
     };
     let mut input: String = attacks.iter().map(|sql| call(1, sql)).collect();
+    input += &call(89, locks(target.config.dialect).0);
     input += &call(90, &sleep);
     let password = target.password.clone();
     let server = Server::with_passwords(store, Box::new(move |_| Ok(password.clone())));
@@ -416,13 +419,33 @@ async fn agent(target: Target) {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(answers.len(), attacks.len() + 1);
+    assert_eq!(answers.len(), attacks.len() + 2);
     for (answer, sql) in answers.iter().zip(&attacks) {
         assert_eq!(answer["result"]["isError"], true, "{sql}: {answer}");
     }
+    // The lock of the first call is free again.
+    let lock = &answers[attacks.len()]["result"];
+    assert_eq!(lock["isError"], false, "{lock}");
+    let (_, free) = locks(target.config.dialect);
+    let free = db.query(free, 1).await.unwrap().rows[0][0].display();
+    assert!(matches!(free.as_deref(), Some("1" | "t")), "{free:?}");
     let last = answers.last().unwrap()["result"]["content"][0]["text"].as_str();
     assert!(last.unwrap().contains(r#"[["2"]]"#), "{last:?}");
     db.query(&format!("DROP TABLE {name}"), 1).await.unwrap();
+}
+
+/// SQL that takes a lock until the session ends, and SQL that says if the lock is free.
+fn locks(dialect: Dialect) -> (&'static str, &'static str) {
+    match dialect {
+        Dialect::Postgres => (
+            "SELECT pg_advisory_lock(424242)",
+            "SELECT pg_try_advisory_lock(424242)",
+        ),
+        _ => (
+            "SELECT GET_LOCK('rowbook_test', 0)",
+            "SELECT IS_FREE_LOCK('rowbook_test')",
+        ),
+    }
 }
 
 /// Waits until the server runs `count` queries of the agent that sleep.
@@ -643,7 +666,7 @@ async fn sqlite_does_not_create_a_file() {
 
 #[tokio::test]
 async fn postgres() {
-    if let Some(target) = Target::from_env("TABLERO_TEST_POSTGRES") {
+    if let Some(target) = Target::from_env("ROWBOOK_TEST_POSTGRES") {
         contract(target.clone()).await;
         one_statement_for_each_request(target.clone()).await;
         postgres_read_only(target.clone()).await;
@@ -658,14 +681,14 @@ async fn postgres() {
 
 #[tokio::test]
 async fn postgres_tls() {
-    if let Some(target) = Target::from_env("TABLERO_TEST_POSTGRES") {
+    if let Some(target) = Target::from_env("ROWBOOK_TEST_POSTGRES") {
         tls_modes(target).await;
     }
 }
 
 #[tokio::test]
 async fn mysql() {
-    if let Some(target) = Target::from_env("TABLERO_TEST_MYSQL") {
+    if let Some(target) = Target::from_env("ROWBOOK_TEST_MYSQL") {
         contract(target.clone()).await;
         mysql_types(target.clone()).await;
         lists_databases(target.clone()).await;
@@ -679,14 +702,14 @@ async fn mysql() {
 
 #[tokio::test]
 async fn mysql_tls() {
-    if let Some(target) = Target::from_env("TABLERO_TEST_MYSQL") {
+    if let Some(target) = Target::from_env("ROWBOOK_TEST_MYSQL") {
         tls_modes(target).await;
     }
 }
 
 #[tokio::test]
 async fn mariadb() {
-    if let Some(target) = Target::from_env("TABLERO_TEST_MARIADB") {
+    if let Some(target) = Target::from_env("ROWBOOK_TEST_MARIADB") {
         contract(target.clone()).await;
         mysql_types(target.clone()).await;
         lists_databases(target.clone()).await;
@@ -701,10 +724,10 @@ async fn mariadb() {
 /// `scripts/test-ssh.sh` starts the SSH server and runs this test.
 #[tokio::test]
 async fn ssh_tunnel() {
-    let Ok(host) = std::env::var("TABLERO_TEST_SSH") else {
+    let Ok(host) = std::env::var("ROWBOOK_TEST_SSH") else {
         return;
     };
-    for name in ["TABLERO_TEST_POSTGRES", "TABLERO_TEST_MYSQL"] {
+    for name in ["ROWBOOK_TEST_POSTGRES", "ROWBOOK_TEST_MYSQL"] {
         let mut target = Target::from_env(name).unwrap();
         target.config.ssh = Some(SshConfig {
             host: host.clone(),
@@ -723,9 +746,9 @@ async fn ssh_tunnel() {
 #[tokio::test]
 async fn agents() {
     for name in [
-        "TABLERO_TEST_POSTGRES",
-        "TABLERO_TEST_MYSQL",
-        "TABLERO_TEST_MARIADB",
+        "ROWBOOK_TEST_POSTGRES",
+        "ROWBOOK_TEST_MYSQL",
+        "ROWBOOK_TEST_MARIADB",
     ] {
         if let Some(target) = Target::from_env(name) {
             agent(target).await;

@@ -149,13 +149,13 @@ async fn run(
                 .push(values.map(|(v, t)| value(v, *t)).collect());
         }
     }
-    // A CALL can return more results. Tablero shows only the first one.
+    // A CALL can return more results. Rowbook shows only the first one.
     rows.drop_result().await?;
     Ok(result)
 }
 
 impl MySql {
-    /// Runs a query of Tablero.
+    /// Runs a query of Rowbook.
     async fn metadata(&self, sql: &str) -> Result<ResultSet> {
         let mut connection = self.connection.lock().await;
         run(&mut connection, sql, usize::MAX, NO_STOP).await
@@ -213,7 +213,8 @@ impl Driver for MySql {
             None => "DATABASE()".into(),
         };
         let sql = format!(
-            "SELECT column_name, column_type, is_nullable, column_default, column_key
+            "SELECT column_name, column_type, is_nullable, column_default, column_key,
+                COALESCE(generation_expression, '') <> ''
             FROM information_schema.columns
             WHERE table_schema = {schema} AND table_name = {}
             ORDER BY ordinal_position",
@@ -251,6 +252,7 @@ impl Driver for MySql {
                 .iter()
                 .position(|name| *name == text(&row[0]))
                 .map(|index| index as u16 + 1),
+            generated: text(&row[5]) == "1",
         };
         Ok(result.rows.iter().map(column).collect())
     }

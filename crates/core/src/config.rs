@@ -72,10 +72,14 @@ impl SafeMode {
     pub fn decide(self, statements: &[&str], dialect: Dialect) -> Decision {
         let risks: Vec<_> = statements.iter().map(|s| sql::risk(s, dialect)).collect();
         let writes = risks.iter().any(|risk| risk.writes);
+        let changes_data = statements
+            .iter()
+            .zip(&risks)
+            .any(|(s, risk)| risk.writes && !sql::changes_only_session(s, dialect));
         let no_where = risks.iter().any(|risk| risk.no_where);
         match self {
             SafeMode::ReadOnly if writes => Decision::Refuse,
-            SafeMode::ConfirmWrites if writes => Decision::Confirm { no_where },
+            SafeMode::ConfirmWrites if changes_data => Decision::Confirm { no_where },
             _ if no_where => Decision::Confirm { no_where },
             _ => Decision::Run,
         }
@@ -138,7 +142,7 @@ pub struct ConnectionConfig {
     pub ssh: Option<SshConfig>,
     #[serde(default)]
     pub color: Option<ConnectionColor>,
-    /// An agent can read this database through `tablero mcp`.
+    /// An agent can read this database through `rowbook mcp`.
     #[serde(default)]
     pub agent_access: bool,
 }
@@ -174,7 +178,7 @@ impl ConnectionConfig {
                 .map_err(|error| Error::Url(error.to_string()))?;
             if server.password().is_some() {
                 return Err(Error::Url(
-                    "Tablero signs in to SSH with a key. Remove the SSH password from the URL."
+                    "Rowbook signs in to SSH with a key. Remove the SSH password from the URL."
                         .into(),
                 ));
             }
@@ -194,7 +198,7 @@ impl ConnectionConfig {
             "postgres" | "postgresql" => Dialect::Postgres,
             "mysql" | "mariadb" => Dialect::MySql,
             "sqlite" | "file" => Dialect::Sqlite,
-            other => return Err(Error::Url(format!("Tablero does not support {other}://."))),
+            other => return Err(Error::Url(format!("Rowbook does not support {other}://."))),
         };
         let decode = |text: &str| percent_decode_str(text).decode_utf8_lossy().into_owned();
         let mut config = Self::new(dialect);
@@ -216,7 +220,7 @@ impl ConnectionConfig {
                 // Without this, the connection could be less safe than the URL says.
                 (key, _) if key.contains("ssl") || key.contains("tls") => {
                     return Err(Error::Url(format!(
-                        "Tablero does not know the option {key}. Use sslmode=require or \
+                        "Rowbook does not know the option {key}. Use sslmode=require or \
                          sslmode=verify-full."
                     )));
                 }
@@ -238,7 +242,7 @@ impl ConnectionConfig {
                 .map_or("SQLite".into(), |name| name.to_string_lossy().into_owned());
         }
         if self.database.is_empty() {
-            self.host.clone()
+            format!("{} on {}", self.dialect.label(), self.host)
         } else {
             self.database.clone()
         }
@@ -297,7 +301,7 @@ fn tls_mode(text: &str) -> Result<TlsMode> {
         "verify-ca" | "verify-full" | "verify-identity" => TlsMode::VerifyFull,
         _ => {
             return Err(Error::Url(format!(
-                "Tablero does not know the TLS mode “{text}”."
+                "Rowbook does not know the TLS mode “{text}”."
             )));
         }
     })
@@ -314,13 +318,13 @@ impl ConnectionStore {
         Self { path: path.into() }
     }
 
-    /// `TABLERO_CONFIG_DIR` replaces the default directory.
+    /// `ROWBOOK_CONFIG_DIR` replaces the default directory.
     pub fn default_location() -> Self {
         let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        let directory = match std::env::var_os("TABLERO_CONFIG_DIR") {
+        let directory = match std::env::var_os("ROWBOOK_CONFIG_DIR") {
             Some(directory) => directory.into(),
-            None if cfg!(target_os = "macos") => home().join("Library/Application Support/Tablero"),
-            None => home().join(".config/tablero"),
+            None if cfg!(target_os = "macos") => home().join("Library/Application Support/Rowbook"),
+            None => home().join(".config/rowbook"),
         };
         Self::new(directory.join("connections.json"))
     }
@@ -348,6 +352,16 @@ impl ConnectionStore {
     pub fn save(&self, connections: &[ConnectionConfig]) -> Result<()> {
         let text = serde_json::to_string_pretty(connections).expect("the config is valid JSON");
         write_private(&self.path, &text).map_err(|error| self.file_error(error))
+    }
+
+    /// Lets agents read a connection, or stops them. Returns the new list.
+    pub fn set_agent_access(&self, id: Uuid, on: bool) -> Result<Vec<ConnectionConfig>> {
+        let mut connections = self.load()?;
+        for config in connections.iter_mut().filter(|config| config.id == id) {
+            config.agent_access = on;
+        }
+        self.save(&connections)?;
+        Ok(connections)
     }
 
     /// The saved queries of a connection.

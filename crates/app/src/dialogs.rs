@@ -6,7 +6,7 @@ use gpui_kit::component::{
     ActiveTheme as _, WindowExt as _, button::ButtonVariant, h_flex, v_flex,
 };
 use gpui_kit::*;
-use tablero_core::ConnectionConfig;
+use rowbook_core::ConnectionConfig;
 
 use crate::ui::color_mark;
 

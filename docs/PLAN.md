@@ -2,11 +2,11 @@
 
 ## Goal
 
-Tablero is an open source, native database client for macOS. The experience of the user has priority over the number of features. If a feature makes a common task slower or less clear, Tablero does not include it.
+Rowbook is an open source, native database client for macOS. The experience of the user has priority over the number of features. If a feature makes a common task slower or less clear, Rowbook does not include it.
 
 ## Principles
 
-[Tables](https://github.com/taylorotwell/tables), the spreadsheet app of Taylor Otwell, is the model for these principles. Its repository has no license, so Tablero uses only the ideas, not the code.
+[Tables](https://github.com/taylorotwell/tables), the spreadsheet app of Taylor Otwell, is the model for these principles. Its repository has no license, so Rowbook uses only the ideas, not the code.
 
 1. **One list and one item.** The sidebar shows queries and tables. The rest of the window shows the item that is open.
 2. **Nothing to save by hand, except data.** The app keeps queries and state. Only a change to the database needs a decision.
@@ -16,7 +16,7 @@ Tablero is an open source, native database client for macOS. The experience of t
 
 ## What TablePlus does well
 
-The source is the public site and the public documentation of TablePlus, read in December 2026. Tablero uses no code, text, or image from TablePlus.
+The source is the public site and the public documentation of TablePlus, read in December 2026. Rowbook uses no code, text, or image from TablePlus.
 
 | Idea | Decision |
 |---|---|
@@ -42,7 +42,7 @@ These projects exist. A contribution to one of them is an alternative to this pr
 | [DBFlux](https://github.com/0xerwin1/dbflux) | Rust, GPUI | Apache-2.0 |
 | [Rustable](https://github.com/RustableApp/Rustable) | Rust, egui | MIT |
 
-Tablero is different in its focus: a small surface, safe defaults, and a permissive license.
+Rowbook is different in its focus: a small surface, safe defaults, and a permissive license.
 
 ## Architecture
 
@@ -54,7 +54,7 @@ crates/app    GPUI interface. Its only SQL is COMMIT and ROLLBACK.
 - **GPUI with gpui-kit** draws with Metal on macOS. It gives a virtual table, a code editor, and accessibility.
 - **Text protocol.** The drivers read all values as text from the server. As a result, a new or unusual type always shows correctly.
 - **More than one session for each connection.** One session reads the tables and saves changes. Each query has its own session, so a slow query or an open transaction does not affect other work. A session opens when it is necessary.
-- **A lost session opens again.** Tablero repeats only its own reads. It never repeats a statement of the user.
+- **A lost session opens again.** Rowbook repeats only its own reads. It never repeats a statement of the user.
 - **Staged changes** use the primary key. A table without a primary key is read-only.
 - **SSH** uses the `ssh` program of the system, so keys, agents, and `~/.ssh/config` work.
 - **MCP** is the same program with the argument `mcp`. It opens its own read-only sessions. It has no path to write data: a suggestion is a saved query.
@@ -77,9 +77,11 @@ crates/app    GPUI interface. Its only SQL is COMMIT and ROLLBACK.
 - [x] Open the last table or query after a restart
 - [x] Panel for the full value of one cell: long text and JSON
 - [x] Copy rows as CSV, JSON, and SQL
+- [x] Connect Claude, ChatGPT, and Codex with one click
+- [ ] Table structure: columns, indexes, and keys. View only.
 - [ ] Export a full table or result to a file
 - [x] Go to the row of a foreign key
-- [ ] Switch the database or the schema without a new connection
+- [ ] Switch the schema without a new connection
 - [x] Color for a connection, for example red for production
 - [x] SSH servers in the URL and from `~/.ssh/config`
 - [x] MCP server, so an agent can read the database. A write needs the approval of the user.
@@ -92,7 +94,7 @@ crates/app    GPUI interface. Its only SQL is COMMIT and ROLLBACK.
 
 ## Later
 
-- [ ] Table structure: view first, then edit
+- [ ] Change the structure of a table
 - [ ] Import CSV
 - [ ] From a row, show the rows of other tables that point to it, for example the orders of a customer
 - [ ] More databases: DuckDB, Redis, SQL Server

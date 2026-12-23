@@ -46,11 +46,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
         env:
-          TABLERO_TEST_KEYCHAIN: 1
+          ROWBOOK_TEST_KEYCHAIN: 1
       - run: scripts/bundle-macos.sh
       # `ditto` keeps the permissions and the signature.
-      - run: ditto -c -k --keepParent dist/Tablero.app dist/Tablero.zip
+      - run: ditto -c -k --keepParent dist/Rowbook.app dist/Rowbook.zip
       - uses: actions/upload-artifact@v7
         with:
-          name: Tablero-macos-arm64
-          path: dist/Tablero.zip
+          path: dist/Rowbook.zip
+          # Without this, the download is a ZIP file in a ZIP file.
+          archive: false

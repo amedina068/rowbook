@@ -1,15 +1,15 @@
-name: tablero-test
+name: rowbook-test
 services:
   postgres:
     image: postgres:17
     environment:
-      POSTGRES_PASSWORD: tablero
+      POSTGRES_PASSWORD: rowbook
     # The image has no certificate, so make a self-signed one for the TLS tests.
     entrypoint:
       - bash
       - -c
       - |
-        openssl req -new -x509 -days 3650 -nodes -subj /CN=tablero-test \
+        openssl req -new -x509 -days 3650 -nodes -subj /CN=rowbook-test \
           -out /etc/server.crt -keyout /etc/server.key 2>/dev/null
         chown postgres /etc/server.key && chmod 600 /etc/server.key
         exec docker-entrypoint.sh postgres -c ssl=on \
@@ -22,18 +22,18 @@ services:
   mysql:
     image: mysql:8.4
     environment:
-      MYSQL_ROOT_PASSWORD: tablero
-      MYSQL_DATABASE: tablero
+      MYSQL_ROOT_PASSWORD: rowbook
+      MYSQL_DATABASE: rowbook
     ports: ["127.0.0.1:53306:3306"]
     healthcheck:
-      test: mysqladmin ping -h 127.0.0.1 -ptablero
+      test: mysqladmin ping -h 127.0.0.1 -prowbook
       interval: 2s
       retries: 60
   mariadb:
     image: mariadb:11
     environment:
-      MARIADB_ROOT_PASSWORD: tablero
-      MARIADB_DATABASE: tablero
+      MARIADB_ROOT_PASSWORD: rowbook
+      MARIADB_DATABASE: rowbook
     ports: ["127.0.0.1:53307:3306"]
     healthcheck:
       test: healthcheck.sh --connect --innodb_initialized

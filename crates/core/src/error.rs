@@ -9,7 +9,7 @@ pub enum Error {
     )]
     Timeout(u64),
     #[error(
-        "Tablero cannot reach the server. Make sure that the server runs, and that the host and the port are correct."
+        "Rowbook cannot reach the server. Make sure that the server runs, and that the host and the port are correct."
     )]
     Unreachable,
     #[error(
@@ -23,6 +23,10 @@ pub enum Error {
     Open(Box<Error>),
     #[error("The connection to the server was lost. Try again to open a new one.")]
     ConnectionLost,
+    #[error(
+        "The connection was lost, and Rowbook opened a new one. This statement did not run. Temporary tables and the settings from SET are gone. Run the statement again if it does not need them."
+    )]
+    NewSession,
     #[error(
         "The connection was lost during the save, so the result is not known. Refresh the table before you save again."
     )]
@@ -42,11 +46,11 @@ pub enum Error {
     #[error("The value contains a NUL character. The database cannot store it as text.")]
     NulCharacter,
     #[error(
-        "The table {0} has no primary key. Tablero cannot identify its rows, so they are read-only."
+        "The table {0} has no primary key. Rowbook cannot identify its rows, so they are read-only."
     )]
     NoPrimaryKey(String),
     #[error(
-        "The statement changed {actual} rows, but it must change exactly 1. Tablero rolled back all changes.\n{statement}"
+        "The statement changed {actual} rows, but it must change exactly 1. Rowbook rolled back all changes.\n{statement}"
     )]
     UnexpectedRowCount { actual: u64, statement: String },
     #[error("The keychain returned an error. {0}")]

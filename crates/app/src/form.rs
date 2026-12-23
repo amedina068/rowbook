@@ -1,10 +1,10 @@
 //! The form of one connection. A URL is sufficient. All other fields are for people who do not
 //! have one.
 
+use crate::ui::color_dot;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
-    WindowExt as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -14,20 +14,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tablero_core::{ConnectionColor, ConnectionConfig, Dialect, SafeMode, SshConfig, TlsMode};
+use rowbook_core::{ConnectionColor, ConnectionConfig, Dialect, SafeMode, SshConfig, TlsMode};
 
 pub enum FormEvent {
     Cancel,
     /// The password is `None` if the user did not change it.
     Save(ConnectionConfig, Option<String>),
     Connect(ConnectionConfig, Option<String>),
-}
-
-/// Adds Tablero to Claude Code. The other agents use the same program and the same argument.
-fn setup_command() -> String {
-    let program = std::env::current_exe().unwrap_or_else(|_| "tablero".into());
-    let program = program.display().to_string().replace('\'', "'\\''");
-    format!("claude mcp add --scope user tablero -- '{program}' mcp")
 }
 
 pub struct ConnectionForm {
@@ -81,9 +74,13 @@ impl ConnectionForm {
                 let text = url.read(cx).value();
                 match event {
                     InputEvent::Change => this.read_url(&text, window, cx),
-                    // The other fields have the values now. The URL can show the password.
-                    InputEvent::Blur if ConnectionConfig::from_url(&text).is_ok() => {
-                        url.update(cx, |input, cx| input.set_value("", window, cx));
+                    InputEvent::Blur if !text.trim().is_empty() => {
+                        match ConnectionConfig::from_url(&text) {
+                            // The other fields have the values now. The URL can show the password.
+                            Ok(_) => url.update(cx, |input, cx| input.set_value("", window, cx)),
+                            Err(error) => this.error = Some(error.to_string().into()),
+                        }
+                        cx.notify();
                     }
                     _ => {}
                 }
@@ -106,7 +103,7 @@ impl ConnectionForm {
         let mut form = Self {
             show_more: !is_new,
             use_ssh: config.ssh.is_some(),
-            ssh_hosts: tablero_core::config::ssh_hosts(),
+            ssh_hosts: rowbook_core::config::ssh_hosts(),
             config: config.clone(),
             is_new,
             url,
@@ -183,6 +180,11 @@ impl ConnectionForm {
     }
 
     fn set_dialect(&mut self, dialect: Dialect, window: &mut Window, cx: &mut Context<Self>) {
+        // A path is not the name of a database on a server.
+        if (self.config.dialect == Dialect::Sqlite) != (dialect == Dialect::Sqlite) {
+            self.database
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
         self.config.dialect = dialect;
         let port = match dialect.default_port() {
             0 => String::new(),
@@ -322,6 +324,7 @@ impl ConnectionForm {
         all: &'static [T],
         current: T,
         label: fn(T) -> &'static str,
+        mark: fn(T) -> Option<ConnectionColor>,
         set: fn(&mut Self, T),
         cx: &Context<Self>,
     ) -> impl IntoElement + use<T> {
@@ -329,19 +332,28 @@ impl ConnectionForm {
         Button::new(id)
             .outline()
             .w_full()
+            .children(mark(current).map(|color| color_dot(color, cx)))
             .label(label(current))
             .dropdown_caret(true)
             .dropdown_menu(move |menu, _, _| {
                 all.iter().fold(menu, |menu, &value| {
                     let form = form.clone();
-                    let item = PopupMenuItem::new(label(value))
-                        .checked(value == current)
-                        .on_click(move |_, _, cx| {
-                            form.update(cx, |form, cx| {
-                                set(form, value);
-                                cx.notify();
-                            });
+                    let item = match mark(value) {
+                        None => PopupMenuItem::new(label(value)),
+                        Some(color) => PopupMenuItem::element(move |_, cx| {
+                            h_flex()
+                                .gap_2()
+                                .child(color_dot(color, cx))
+                                .child(label(value))
+                        })
+                        .accessibility_label(label(value)),
+                    };
+                    let item = item.checked(value == current).on_click(move |_, _, cx| {
+                        form.update(cx, |form, cx| {
+                            set(form, value);
+                            cx.notify();
                         });
+                    });
                     menu.item(item)
                 })
             })
@@ -376,6 +388,7 @@ impl ConnectionForm {
             &SafeMode::ALL,
             self.config.safe_mode,
             SafeMode::label,
+            |_| None,
             |form, mode| form.config.safe_mode = mode,
             cx,
         );
@@ -384,6 +397,7 @@ impl ConnectionForm {
             &TlsMode::ALL,
             self.config.tls,
             TlsMode::label,
+            |_| None,
             |form, mode| form.config.tls = mode,
             cx,
         );
@@ -400,51 +414,10 @@ impl ConnectionForm {
             colors,
             self.config.color,
             |color| color.map_or("None", ConnectionColor::label),
+            |color| color,
             |form, color| form.config.color = color,
             cx,
         );
-        let agent = Switch::new("agent-access")
-            .small()
-            .label("Let an AI agent read this database (MCP)")
-            .checked(self.config.agent_access)
-            .on_change(cx.listener(|this, value, _, cx| {
-                this.config.agent_access = *value;
-                cx.notify();
-            }));
-        let setup = v_flex()
-            .items_start()
-            .gap_2()
-            .child(
-                div()
-                    .w_full()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(
-                        "The agent only reads. It can suggest a query, and you decide if it runs. \
-                         Your agent sends the rows that it reads to its own service.",
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(
-                        "For Claude Code: copy this command, paste it in the Terminal app, and \
-                         press Enter. Then ask Claude: “List my databases in Tablero.”",
-                    ),
-            )
-            .child(
-                Button::new("copy-setup")
-                    .outline()
-                    .xsmall()
-                    .icon(IconName::Copy)
-                    .label("Copy setup command")
-                    .on_click(|_, window, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(setup_command()));
-                        window.push_notification("Copied", cx);
-                    }),
-            );
         let form = cx.entity();
         let hosts = self.ssh_hosts.clone();
         let choose_host = Button::new("ssh-hosts")
@@ -515,8 +488,6 @@ impl ConnectionForm {
                         ),
                 )
             })
-            .child(agent)
-            .when(self.config.agent_access, |this| this.child(setup))
     }
 
     fn file_field(&self, cx: &mut Context<Self>) -> Div {

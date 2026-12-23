@@ -97,9 +97,9 @@ fn comment_len(rest: &str, dialect: Dialect) -> Option<usize> {
 pub fn ends_in_comment_or_text(before: &str, dialect: Dialect) -> bool {
     // A closed comment or text has no effect on a word that comes after it. An open one contains
     // the word.
-    const MARK: &str = "tablero_mark";
+    const MARK: &str = "rowbook_mark";
     let text = format!("{before} {MARK}");
-    !matches!(scan(&text, dialect).last(), Some((Token::Word(word), _)) if word == "TABLERO_MARK")
+    !matches!(scan(&text, dialect).last(), Some((Token::Word(word), _)) if word == "ROWBOOK_MARK")
 }
 
 /// MySQL starts a `--` comment only if a space or a control character comes after it.
@@ -413,6 +413,50 @@ pub fn can_stop_early(sql: &str, dialect: Dialect) -> bool {
     !calls && !risk(sql, dialect).writes
 }
 
+/// `true` if the list of tables or their columns can change.
+pub fn changes_tables(sql: &str, dialect: Dialect) -> bool {
+    matches!(
+        scan(sql, dialect).first(),
+        Some((Token::Word(word), _))
+            if matches!(word.as_str(), "CREATE" | "DROP" | "ALTER" | "RENAME")
+    )
+}
+
+/// `USE` in MySQL. A comment that the server runs can contain it also.
+pub fn can_change_database(sql: &str, dialect: Dialect) -> bool {
+    let tokens = scan(sql, dialect);
+    let first = tokens.first().map(|(token, _)| token);
+    dialect == Dialect::MySql
+        && (first == Some(&Token::Word("USE".into()))
+            || tokens
+                .iter()
+                .any(|(token, _)| *token == Token::ExecutableComment))
+}
+
+/// `true` if the statement changes only the session of the user, not the data. All other forms of
+/// `SET` count as a change, because they can change the server or call a function.
+pub fn changes_only_session(sql: &str, dialect: Dialect) -> bool {
+    let tokens = scan(sql, dialect);
+    let is_special =
+        |token: &Token| matches!(token, Token::ExecutableComment | Token::Symbol('(' | '@'));
+    if tokens.iter().any(|(token, _)| is_special(token)) {
+        return false;
+    }
+    let words: Vec<&str> = tokens
+        .iter()
+        .filter_map(|(token, _)| match token {
+            Token::Word(word) => Some(word.as_str()),
+            _ => None,
+        })
+        .collect();
+    matches!(
+        (dialect, words.as_slice()),
+        (Dialect::MySql, ["USE", ..] | ["SET", "NAMES", ..])
+            | (Dialect::Postgres, ["SET", "SEARCH_PATH", ..])
+            | (_, ["BEGIN"] | ["START", "TRANSACTION"] | ["ROLLBACK"])
+    )
+}
+
 /// `Some(true)` if the statement starts a transaction, and `Some(false)` if it ends one.
 pub fn transaction_after(sql: &str, dialect: Dialect) -> Option<bool> {
     let tokens = scan(sql, dialect);
@@ -480,6 +524,37 @@ mod tests {
 
     fn parts(sql: &str, dialect: Dialect) -> Vec<&str> {
         split(sql, dialect).into_iter().map(|r| &sql[r]).collect()
+    }
+
+    #[test]
+    fn knows_the_statements_for_the_session() {
+        let (mysql, postgres) = (Dialect::MySql, Dialect::Postgres);
+        for (sql, dialect) in [
+            ("use blog", mysql),
+            ("-- a\nUSE `blog`", mysql),
+            ("set names utf8mb4", mysql),
+            ("begin", postgres),
+            ("set search_path to sales", postgres),
+        ] {
+            assert!(changes_only_session(sql, dialect), "{sql}");
+        }
+        for (sql, dialect) in [
+            ("set global max_connections = 1", mysql),
+            ("set names utf8 /*! , @@global.x = 1 */", mysql),
+            ("set password = 'a'", mysql),
+            ("set search_path = f()", postgres),
+            (
+                "set session characteristics as transaction read write",
+                postgres,
+            ),
+            ("begin read write", postgres),
+            ("commit", postgres),
+            ("use blog", postgres),
+        ] {
+            assert!(!changes_only_session(sql, dialect), "{sql}");
+        }
+        assert!(can_change_database("/*! use blog */", mysql));
+        assert!(!can_change_database("select 1", mysql));
     }
 
     #[test]
