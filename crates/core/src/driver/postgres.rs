@@ -1,10 +1,11 @@
 use std::{
+    io::Cursor,
     net::{IpAddr, Ipv4Addr},
     time::Duration,
 };
 
 use async_trait::async_trait;
-use futures_util::{StreamExt, pin_mut};
+use futures_util::{SinkExt, StreamExt, pin_mut};
 use tokio::sync::Mutex;
 use tokio_postgres::{CancelToken, Client, SimpleQueryMessage, config::SslMode, error::SqlState};
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -14,7 +15,9 @@ use super::{
 };
 use crate::{
     ColumnInfo, ConnectionConfig, Databases, DbObject, Dialect, Error, ForeignKey, IndexInfo,
-    ObjectKind, Result, ResultSet, SafeMode, TableRef, TlsMode, Value, export::FileWriter, tls,
+    ObjectKind, Result, ResultSet, SafeMode, TableRef, TlsMode, Value,
+    export::{FileWriter, Progress},
+    tls,
 };
 
 pub struct Postgres {
@@ -349,6 +352,25 @@ impl Driver for Postgres {
             client.batch_execute("ROLLBACK").await?;
         }
         result
+    }
+
+    async fn run(&self, sql: &str) -> Result<u64> {
+        self.client.lock().await.batch_execute(sql).await?;
+        Ok(0)
+    }
+
+    async fn copy_in(&self, sql: &str, data: &[u8], progress: &Progress) -> Result<()> {
+        const PART: usize = 64 * 1024;
+        let client = self.client.lock().await;
+        let sink = client.copy_in::<_, Cursor<Vec<u8>>>(sql).await?;
+        pin_mut!(sink);
+        for part in data.chunks(PART) {
+            // Without `finish`, the server removes the rows of this COPY.
+            progress.check()?;
+            sink.send(Cursor::new(part.to_vec())).await?;
+        }
+        sink.finish().await?;
+        Ok(())
     }
 
     async fn export(&self, sql: &str, out: FileWriter) -> Result<u64> {

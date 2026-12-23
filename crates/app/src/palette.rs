@@ -137,6 +137,9 @@ fn commands(place: Place, has_databases: bool) -> Vec<Choice> {
             Command("Export as SQL…", IconName::Download, || {
                 Box::new(ExportSql)
             }),
+            Command("Import CSV into this table…", IconName::Upload, || {
+                Box::new(ImportCsv)
+            }),
         ]),
         Place::Query => commands.extend([
             Command("Run statement", IconName::Play, || Box::new(RunQuery)),
@@ -159,6 +162,9 @@ fn commands(place: Place, has_databases: bool) -> Vec<Choice> {
         }));
     }
     commands.extend([
+        Command("Import a SQL file…", IconName::Upload, || {
+            Box::new(ImportSql)
+        }),
         Command("Query history", IconName::Clock, || Box::new(ShowHistory)),
         Command("Clear the query history…", IconName::Trash, || {
             Box::new(ClearHistory)

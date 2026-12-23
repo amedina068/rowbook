@@ -114,12 +114,16 @@ impl Progress {
         self.stopped.store(true, Ordering::SeqCst);
     }
 
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn add(&self, rows: u64) {
         self.rows.fetch_add(rows, Ordering::Relaxed);
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        match self.stopped.load(Ordering::SeqCst) {
+        match self.is_stopped() {
             true => Err(Error::Stopped),
             false => Ok(()),
         }
@@ -213,7 +217,13 @@ impl FileWriter {
                 let values = values.collect::<Result<Vec<_>>>()?.join(", ");
                 if count.is_multiple_of(ROWS_IN_INSERT) {
                     let end = if count == 0 { "" } else { ";\n" };
-                    let start = insert_start(*dialect, table, &self.columns);
+                    let table = match dialect {
+                        // The schema is the name of the database. With it, an import into a copy
+                        // would change the original database.
+                        Dialect::MySql => dialect.quote_ident(&table.name),
+                        _ => table.quoted(*dialect),
+                    };
+                    let start = insert_start(*dialect, &table, &self.columns);
                     format!("{end}{start}\n({values})")
                 } else {
                     format!(",\n({values})")
@@ -253,13 +263,8 @@ impl Drop for FileWriter {
     }
 }
 
-fn insert_start(dialect: Dialect, table: &TableRef, columns: &[String]) -> String {
-    let table = match dialect {
-        // The schema is the name of the database. With it, an import into a copy would change the
-        // original database.
-        Dialect::MySql => dialect.quote_ident(&table.name),
-        _ => table.quoted(dialect),
-    };
+/// `table` is the name with its quotes.
+pub(crate) fn insert_start(dialect: Dialect, table: &str, columns: &[String]) -> String {
     let names = columns.iter().map(|name| dialect.quote_ident(name));
     let names = names.collect::<Vec<_>>().join(", ");
     // Without this, PostgreSQL refuses a value for `GENERATED ALWAYS AS IDENTITY`.

@@ -39,6 +39,9 @@ pub enum Error {
     Tunnel(String),
     #[error("The connection URL is not valid. {0}")]
     Url(String),
+    /// The text already says where the fault is and what is in the database.
+    #[error("{0}")]
+    Import(String),
     #[error("You stopped this statement.")]
     Stopped,
     #[error("The filter must be one condition, without a semicolon.")]

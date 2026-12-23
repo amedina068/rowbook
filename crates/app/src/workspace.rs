@@ -796,7 +796,7 @@ impl Workspace {
             changes: self.change_count(cx),
             transactions: tabs().filter(|tab| tab.in_transaction()).count(),
             running: tabs().filter(|tab| !tab.is_idle()).count(),
-            job: self.has_job(),
+            job: self.job.as_ref().map(jobs::Job::work),
         };
         if unsaved.is_empty() {
             return then(window, cx);
@@ -1011,6 +1011,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_databases))
             .on_action(cx.listener(Self::new_query))
             .on_action(cx.listener(Self::show_history))
+            .on_action(cx.listener(Self::import_csv))
+            .on_action(cx.listener(Self::import_sql))
             .on_action(cx.listener(Self::clear_history))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::disconnect))
