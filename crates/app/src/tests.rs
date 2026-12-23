@@ -1150,3 +1150,43 @@ fn the_user_shares_a_database_with_an_agent(cx: &mut TestAppContext) {
     app.click("Claude");
     assert_eq!(agents.status(Agent::Claude), Status::Disconnected);
 }
+
+#[gpui_kit::test]
+fn the_user_gives_a_query_a_name(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.query("select 'é';\nselect 2");
+    let state = |app: &mut Harness| {
+        app.workspace(|workspace, _, cx| {
+            let query = workspace.active_query().unwrap();
+            let sql = query.read(cx).editor().read(cx).value().to_string();
+            (workspace.queries()[0].title().to_string(), sql)
+        })
+    };
+    app.keys("secondary-p");
+    app.type_text("rename");
+    app.keys("enter");
+    app.type_text("Late orders");
+    app.keys("enter");
+    let named = (
+        "Late orders".into(),
+        "-- Late orders\nselect 'é';\nselect 2".into(),
+    );
+    assert_eq!(state(&mut app), named);
+
+    // The cursor stays in the SQL.
+    app.type_text("0");
+    assert_eq!(state(&mut app).1, "-- Late orders\n0select 'é';\nselect 2");
+    app.keys("backspace");
+
+    // Escape keeps the old name.
+    app.keys("secondary-p");
+    app.type_text("rename");
+    app.keys("enter");
+    app.type_text("Other");
+    app.keys("escape");
+    assert_eq!(state(&mut app), named);
+
+    // The cursor is in the SQL again, and one undo removes the name.
+    app.keys("secondary-z secondary-z secondary-z");
+    assert_eq!(state(&mut app).1, "select 'é';\nselect 2");
+}

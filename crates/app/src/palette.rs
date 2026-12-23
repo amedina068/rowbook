@@ -105,6 +105,7 @@ fn commands(place: Place, has_databases: bool) -> Vec<Choice> {
             Command("Run all statements", IconName::Play, || Box::new(RunAll)),
             Command("Copy as CSV", IconName::Copy, || Box::new(CopyCsv)),
             Command("Copy as JSON", IconName::Copy, || Box::new(CopyJson)),
+            Command("Rename query", IconName::Pencil, || Box::new(RenameQuery)),
             Command("Delete query", IconName::Trash, || Box::new(DeleteQuery)),
         ]),
     }

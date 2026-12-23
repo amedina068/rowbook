@@ -27,16 +27,23 @@ pub fn short_text(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
+/// The title of the bar. It becomes shorter before the details, because the details can say that
+/// some rows are missing.
+pub fn bar_title(title: impl Into<SharedString>) -> Div {
+    let mut title = short_text(title).font_semibold();
+    title.style().flex_shrink = Some(1000.);
+    title
+}
+
 /// The bar at the top of the content: what is open on the left, and what the user can do on the
 /// right. It also moves the window.
 pub fn content_bar(
-    title: impl Into<SharedString>,
+    title: impl IntoElement,
     details: impl IntoElement,
     actions: impl IntoElement,
     cx: &App,
 ) -> Stateful<Div> {
     let theme = cx.theme();
-    let title: SharedString = title.into();
     // Two title bars are in one window, so each one needs a different parent.
     div().id("content-bar").flex_shrink_0().child(
         TitleBar::new()
@@ -54,13 +61,7 @@ pub fn content_bar(
                         .overflow_hidden()
                         .gap_3()
                         .pr_3()
-                        .child({
-                            // The title becomes shorter before the details, because the details can
-                            // say that some rows are missing.
-                            let mut title = short_text(title).font_semibold();
-                            title.style().flex_shrink = Some(1000.);
-                            title
-                        })
+                        .child(title)
                         .child(
                             h_flex()
                                 .flex_grow(1.)

@@ -62,6 +62,7 @@ impl Workspace {
             None => self.opens(&name),
         };
         let opened = row.clone();
+        let renamed = item.clone();
         let line = line
             .id(("item", index))
             .role(Role::Button)
@@ -80,7 +81,12 @@ impl Workspace {
             .when(!is_active, |this| {
                 this.hover(|this| this.bg(theme.foreground.opacity(0.05)))
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if event.click_count() == 2
+                    && let Some(Item::Query(id)) = renamed.clone()
+                {
+                    return this.rename_query(id, window, cx);
+                }
                 this.open_sidebar_row(opened.clone(), window, cx);
             }))
             .child(
@@ -118,7 +124,15 @@ impl Workspace {
         let this = cx.entity();
         line.context_menu(move |menu, _, _| {
             let (this, id) = (this.clone(), id.clone());
+            let (renamed, name) = (this.clone(), id.clone());
             menu.item(
+                PopupMenuItem::new("Rename query").on_click(move |_, window, cx| {
+                    renamed.update(cx, |this, cx| {
+                        this.rename_query(name.clone(), window, cx);
+                    });
+                }),
+            )
+            .item(
                 PopupMenuItem::new("Delete query…").on_click(move |_, window, cx| {
                     this.update(cx, |this, cx| {
                         this.confirm_delete_query(id.clone(), window, cx);

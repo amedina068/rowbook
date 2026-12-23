@@ -33,6 +33,7 @@ actions!(
         RangeUp,
         RedoChange,
         Refresh,
+        RenameQuery,
         RunAll,
         RunQuery,
         Save,
@@ -105,6 +106,7 @@ pub fn init(cx: &mut App) {
         bind("escape", CancelEdit, Some("CellEditor > Input")),
         bind("tab", EditNext, Some("CellEditor > Input")),
         bind("shift-tab", EditPrevious, Some("CellEditor > Input")),
+        bind("escape", CancelEdit, Some("QueryName > Input")),
         bind("secondary-enter", RunQuery, Some("QueryTab")),
         bind("secondary-enter", RunQuery, Some("QueryTab > Input")),
         bind("secondary-shift-enter", RunAll, Some("QueryTab")),
@@ -135,6 +137,7 @@ pub fn init(cx: &mut App) {
             vec![
                 MenuItem::action("New Query", NewQuery),
                 MenuItem::action("Save Changes", Save),
+                MenuItem::action("Rename Query", RenameQuery),
                 MenuItem::action("Delete Query", DeleteQuery),
                 MenuItem::separator(),
                 MenuItem::action("Close Window", CloseWindow),
