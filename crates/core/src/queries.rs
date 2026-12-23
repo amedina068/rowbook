@@ -8,7 +8,11 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{Error, Result, config::write_private};
+use crate::{
+    Dialect, Error, Result,
+    config::write_private,
+    history::{self, HistoryEntry},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedQuery {
@@ -101,10 +105,17 @@ pub struct QueryStore {
     folder: PathBuf,
 }
 
-fn file_error(path: &Path, source: std::io::Error) -> Error {
+pub(crate) fn file_error(path: &Path, source: std::io::Error) -> Error {
     Error::File {
         path: path.display().to_string(),
         source,
+    }
+}
+
+fn remove_file(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(file_error(path, error)),
+        _ => Ok(()),
     }
 }
 
@@ -143,6 +154,19 @@ impl QueryStore {
     pub fn save_last_database(&self, name: &str) -> Result<()> {
         let path = self.folder.join(LAST_DATABASE);
         write_private(&path, name).map_err(|error| file_error(&path, error))
+    }
+
+    pub fn add_history(&self, entry: &HistoryEntry, dialect: Dialect) -> Result<()> {
+        history::add(&self.folder.join(history::FILE), entry, dialect)
+    }
+
+    /// The statements that ran, with the newest first.
+    pub fn history(&self) -> Result<Vec<HistoryEntry>> {
+        history::load(&self.folder.join(history::FILE))
+    }
+
+    pub fn clear_history(&self) -> Result<()> {
+        remove_file(&self.folder.join(history::FILE))
     }
 
     pub(crate) fn new(folder: PathBuf) -> Self {
@@ -204,13 +228,7 @@ impl QueryStore {
     }
 
     pub fn remove(&self, id: &str) -> Result<()> {
-        let path = self.path(id);
-        match std::fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                Err(file_error(&path, error))
-            }
-            _ => Ok(()),
-        }
+        remove_file(&self.path(id))
     }
 
     /// Removes all the queries, but no other file of the folder.
@@ -218,7 +236,7 @@ impl QueryStore {
         for id in self.ids()? {
             self.remove(&id)?;
         }
-        for name in [LAST_ITEM, LAST_DATABASE] {
+        for name in [LAST_ITEM, LAST_DATABASE, history::FILE] {
             _ = std::fs::remove_file(self.folder.join(name));
         }
         // This fails if the folder does not exist, or if it contains other files. Both are correct.

@@ -26,6 +26,7 @@ Rowbook has three goals:
 - Go from a foreign key to its row
 - See the structure of a table: columns, types, indexes, and foreign keys
 - Copy rows as text, CSV, JSON, or `INSERT`
+- Find a query that you ran before. The history opens the query, but it does not run it.
 - Export a full table or a full result to a CSV, JSON, or SQL file
 - Remote servers through SSH. Rowbook uses your keys and your `~/.ssh/config`.
 - A color for each connection, for example red for production
@@ -89,6 +90,7 @@ Any program that runs with your user account can also start `rowbook mcp` or cha
 
 - The passwords are in the macOS Keychain. The connection file does not contain them. Each password belongs to one server address, so a changed file cannot send it to a different server.
 - The saved queries are files that only your user account can read. Do not write passwords in a query.
+- The query history is a file that only your user account can read. It does not keep a statement that sets a password. To remove it, use **Clear the query history** in `⌘P`.
 - Each changed row must match exactly one row in the database. If it does not, Rowbook cancels the full transaction.
 - By default, Rowbook asks before SQL changes data. It always warns about `UPDATE` and `DELETE` without `WHERE`.
 - A read-only connection also opens a read-only session on the server.
@@ -106,6 +108,7 @@ Any program that runs with your user account can also start `rowbook mcp` or cha
 | `⌘⇧F` | Search the list of tables and queries. `↓` and `↵` open a result. |
 | `↵` | Edit the cell |
 | `Space` | Show the full value. In this panel, `↵` keeps the text and `⇧↵` adds a line. |
+| `⌘Y` | Find a query that you ran before |
 | `⌘D` | Show the structure of the table, or its rows |
 | `⌘↵` in a table | Go to the row that a foreign key names |
 | `⇧↑` / `⇧↓` | Select more rows |

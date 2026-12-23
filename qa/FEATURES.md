@@ -82,6 +82,13 @@ On Linux, use `Ctrl` where this file says `⌘`. The demo database is a shop wit
 3. Run a query that returns more than 10,000 rows. Export the result as JSON. The file has all the rows.
 4. Export a large table. The bottom of the sidebar shows the number of rows. Select **Stop**. There is no new file.
 
+## F-08d Query history
+
+1. Run three different queries. Press `⌘Y` (`Ctrl+Shift+Y` on Linux). The newest query is first, with its age and its result.
+2. Type two words of an old query. Press Enter. The query opens, but it does not run.
+3. Run `CREATE USER x IDENTIFIED BY 'y'`. This statement does not appear in the history.
+4. Press `⌘P` and select **Clear the query history…**. After you confirm, the history is empty.
+
 ## F-09 Queries
 
 1. Press `⌘T`. Type `select * from ord`. The app suggests table names.

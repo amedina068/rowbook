@@ -7,6 +7,7 @@ pub mod driver;
 pub mod error;
 pub mod export;
 pub mod filter;
+pub mod history;
 pub mod mcp;
 pub mod queries;
 pub mod secrets;
@@ -22,6 +23,7 @@ pub use config::{
 pub use driver::{Connection, connect};
 pub use error::{Error, Result};
 pub use filter::{Filter, FilterOp, Sort, TableQuery};
+pub use history::{HistoryEntry, Outcome};
 pub use queries::{LastItem, QueryStore, SavedQuery};
 pub use types::{
     ColumnInfo, Databases, DbObject, Dialect, ForeignKey, IndexInfo, ObjectKind, ResultSet,
