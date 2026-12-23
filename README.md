@@ -24,6 +24,7 @@ Rowbook has three goals:
 - Queries that save themselves. Select the title to give a query a name. Each query is a plain `.sql` file, and its name is a comment in the first line.
 - A panel for long text and JSON
 - Go from a foreign key to its row
+- See the structure of a table: columns, types, indexes, and foreign keys
 - Copy rows as text, CSV, JSON, or `INSERT`
 - Remote servers through SSH. Rowbook uses your keys and your `~/.ssh/config`.
 - A color for each connection, for example red for production
@@ -104,6 +105,7 @@ Any program that runs with your user account can also start `rowbook mcp` or cha
 | `⌘⇧F` | Search the list of tables and queries. `↓` and `↵` open a result. |
 | `↵` | Edit the cell |
 | `Space` | Show the full value. In this panel, `↵` keeps the text and `⇧↵` adds a line. |
+| `⌘D` | Show the structure of the table, or its rows |
 | `⌘↵` in a table | Go to the row that a foreign key names |
 | `⇧↑` / `⇧↓` | Select more rows |
 | `⌘C` | Copy the cell or the rows |
