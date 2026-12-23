@@ -7,12 +7,16 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex,
     input::{Input, InputState},
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
-    table::{Column, ColumnSort, TableDelegate, TableState},
+    table::{Column, ColumnSort, TableDelegate, TableSelection, TableState},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tablero_core::{ChangeSet, ColumnInfo, NewValue, Sort, Value};
+use tablero_core::{
+    ChangeSet, ColumnInfo, Dialect, NewValue, Sort, TableRef, Value,
+    export::{Format, rows_to_inserts, rows_to_text},
+};
 
 /// A longer text does not fit in a cell, and it makes the layout slow.
 const MAX_CELL_CHARS: usize = 300;
@@ -22,9 +26,22 @@ pub enum GridEvent {
     Sort(Option<Sort>),
     Set(usize, usize, NewValue),
     Edit(usize, usize),
-    ToggleDelete(usize),
-    FilterBy(usize, Option<String>),
+    ToggleDelete(Vec<usize>),
+    FilterBy(usize, Value),
+    /// Selects the rows from the last selected row to this one.
+    SelectTo(usize),
+    Copy(CopyFormat),
+    ShowValue,
+    FollowKey,
     LoadMore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyFormat {
+    Text,
+    Csv,
+    Json,
+    Inserts,
 }
 
 impl EventEmitter<GridEvent> for TableState<GridDelegate> {}
@@ -48,6 +65,10 @@ pub struct GridDelegate {
     pub editable: bool,
     /// The database has more rows than the grid.
     pub has_more: bool,
+    /// The text of a grid without rows.
+    pub status: &'static str,
+    /// The columns that contain a foreign key.
+    pub links: Vec<bool>,
 }
 
 enum Shown {
@@ -86,6 +107,9 @@ impl GridDelegate {
         self.numeric = (0..names.len())
             .map(|index| {
                 let mut values = rows.iter().map(|row| &row[index]);
+                if let Some(info) = self.info.get(index) {
+                    return info.is_numeric();
+                }
                 matches!(
                     values.find(|value| **value != Value::Null),
                     Some(Value::Number(_))
@@ -121,6 +145,29 @@ impl GridDelegate {
         }
     }
 
+    /// The value from the database, without the staged change.
+    pub fn value(&self, row: usize, column: usize) -> Option<&Value> {
+        self.rows.get(row)?.get(column)
+    }
+
+    /// The value with its staged change. A default value is not known, so it returns `None`.
+    pub fn current_value(&self, row: usize, column: usize) -> Option<Value> {
+        match self.changes.get(row, column, self.rows.len()) {
+            Some(NewValue::Text(text)) => Some(Value::Text(text.clone())),
+            Some(NewValue::Null) => Some(Value::Null),
+            Some(NewValue::Default) => None,
+            None => self.value(row, column).cloned(),
+        }
+    }
+
+    /// The name of a state that is not a value, for example NULL.
+    pub fn mark(&self, row: usize, column: usize) -> Option<&'static str> {
+        match self.shown(row, column) {
+            Shown::Mark(mark) => Some(mark),
+            Shown::Text(_) => None,
+        }
+    }
+
     pub fn can_edit(&self, row: usize, column: usize) -> bool {
         let blob = matches!(
             self.rows.get(row).and_then(|row| row.get(column)),
@@ -136,11 +183,24 @@ impl GridDelegate {
             None if self.is_inserted(row) => return Shown::Mark("DEFAULT"),
             _ => {}
         }
-        match self.text(row, column) {
-            None => Shown::Mark("NULL"),
-            Some(text) if text.is_empty() => Shown::Mark("EMPTY"),
-            Some(text) => Shown::Text(one_line(&text).into()),
+        // The grid draws each cell many times, so do not copy a long value.
+        let text = match self.changes.get(row, column, self.rows.len()) {
+            Some(NewValue::Text(text)) => text,
+            _ => match self.value(row, column) {
+                None | Some(Value::Null) => return Shown::Mark("NULL"),
+                Some(Value::Text(text) | Value::Number(text)) => text,
+                Some(Value::Blob(bytes)) => {
+                    let start = &bytes[..bytes.len().min(MAX_CELL_CHARS / 2)];
+                    let text = Value::Blob(start.to_vec()).display().unwrap_or_default();
+                    let end = if start.len() < bytes.len() { "…" } else { "" };
+                    return Shown::Text(format!("{text}{end}").into());
+                }
+            },
+        };
+        if text.is_empty() {
+            return Shown::Mark("EMPTY");
         }
+        Shown::Text(one_line(text).into())
     }
 }
 
@@ -242,8 +302,16 @@ impl TableDelegate for GridDelegate {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let is_key = self.info.get(column).is_some_and(|info| info.primary_key);
+        let is_key = self.info.get(column).is_some_and(ColumnInfo::is_key);
         let sortable = !self.info.is_empty();
+        let details = self.info.get(column).map(|info| {
+            let null = if info.nullable {
+                "can be NULL"
+            } else {
+                "not NULL"
+            };
+            SharedString::from(format!("{} · {null}", info.data_type))
+        });
         let numeric = self.numeric[column];
         h_flex()
             .id(("header", column))
@@ -253,6 +321,9 @@ impl TableDelegate for GridDelegate {
                     .on_click(cx.listener(move |table, _, window, cx| {
                         table.delegate_mut().sort_next(column, window, cx);
                     }))
+            })
+            .when_some(details, |this, details| {
+                this.tooltip(move |window, cx| Tooltip::new(details.clone()).build(window, cx))
             })
             .w_full()
             .px_2()
@@ -298,6 +369,14 @@ impl TableDelegate for GridDelegate {
             .id(("cell", row * self.columns.len() + column))
             .size_full()
             .px_2()
+            // The table selects one cell for each click. With Shift, select a range of rows.
+            .capture_any_mouse_down(cx.listener(move |_, event: &MouseDownEvent, window, cx| {
+                if event.modifiers.shift && event.button == MouseButton::Left {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    cx.emit(GridEvent::SelectTo(row));
+                }
+            }))
             .when(changed, |this| this.bg(theme.warning.opacity(0.16)))
             .when(deleted, |this| this.bg(theme.danger.opacity(0.1)))
             .child(
@@ -310,7 +389,7 @@ impl TableDelegate for GridDelegate {
                     .text_size(px(13.))
                     .when(numeric, |this| this.text_right().font_features(tabular()))
                     .when(is_mark, |this| {
-                        this.text_color(theme.muted_foreground.opacity(0.6))
+                        this.text_xs().text_color(theme.muted_foreground)
                     })
                     .when(deleted, |this| this.line_through().text_color(theme.danger))
                     .child(text),
@@ -342,8 +421,100 @@ impl TableDelegate for GridDelegate {
             .justify_center()
             .text_sm()
             .text_color(cx.theme().muted_foreground)
-            .child("No rows")
+            .child(if self.status.is_empty() {
+                "No rows"
+            } else {
+                self.status
+            })
     }
+}
+
+/// The selected rows. A selected cell selects its row.
+pub fn selected_rows(grid: &TableState<GridDelegate>, cx: &App) -> Vec<usize> {
+    match grid.selection() {
+        TableSelection::Cell(row, _) => vec![row],
+        _ => grid.selected_rows(cx),
+    }
+}
+
+/// Selects all rows between two rows. The first one stays the start of the range.
+pub fn select_range(
+    grid: &mut TableState<GridDelegate>,
+    from: usize,
+    to: usize,
+    cx: &mut Context<TableState<GridDelegate>>,
+) {
+    if from <= to {
+        grid.set_selected_rows(from..=to, cx);
+    } else {
+        grid.set_selected_rows((to..=from).rev(), cx);
+    }
+    grid.scroll_to_row(to, cx);
+}
+
+/// The end of the range after Shift and an arrow key.
+pub fn next_range_end(grid: &TableState<GridDelegate>, down: bool) -> Option<usize> {
+    let row = match grid.selection() {
+        TableSelection::Cell(row, _) | TableSelection::Row(row) => row,
+        _ => return None,
+    };
+    let last = grid.delegate().row_total().checked_sub(1)?;
+    Some(if down {
+        (row + 1).min(last)
+    } else {
+        row.saturating_sub(1)
+    })
+}
+
+/// Copies the selected cell as text, or the selected rows. The rows contain the staged changes.
+pub fn copy_rows(
+    grid: &Entity<TableState<GridDelegate>>,
+    format: CopyFormat,
+    table: Option<(Dialect, &TableRef)>,
+    cx: &mut App,
+) -> tablero_core::Result<()> {
+    if let Some(text) = copied_text(grid.read(cx), format, table, cx)? {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+    Ok(())
+}
+
+fn copied_text(
+    grid: &TableState<GridDelegate>,
+    format: CopyFormat,
+    table: Option<(Dialect, &TableRef)>,
+    cx: &App,
+) -> tablero_core::Result<Option<String>> {
+    let delegate = grid.delegate();
+    if let (CopyFormat::Text, TableSelection::Cell(row, column)) = (format, grid.selection()) {
+        return Ok(Some(delegate.text(row, column).unwrap_or_default()));
+    }
+    let columns: Vec<String> = delegate
+        .columns
+        .iter()
+        .map(|c| c.name.to_string())
+        .collect();
+    let rows: Vec<Vec<Value>> = selected_rows(grid, cx)
+        .into_iter()
+        .map(|row| {
+            let cells = 0..columns.len();
+            cells
+                .map(|column| delegate.current_value(row, column).unwrap_or(Value::Null))
+                .collect()
+        })
+        .collect();
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let write = |format| rows_to_text(format, &columns, &delegate.numeric, &rows);
+    Ok(Some(match (format, table) {
+        (CopyFormat::Csv, _) => write(Format::Csv),
+        (CopyFormat::Json, _) => write(Format::Json),
+        (CopyFormat::Inserts, Some((dialect, table))) => {
+            rows_to_inserts(dialect, table, &columns, &rows)?
+        }
+        _ => write(Format::Text),
+    }))
 }
 
 fn cell_menu(
@@ -353,50 +524,80 @@ fn cell_menu(
     column: usize,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    table.update(cx, |table, cx| table.set_selected_cell(row, column, cx));
-    let grid = table.read(cx).delegate();
-    let text = grid.text(row, column);
-    let has_filter = !grid.info.is_empty() && !grid.is_inserted(row);
-    let (editable, can_edit) = (grid.editable, grid.can_edit(row, column));
-    let delete = if grid.changes.is_deleted(row) {
-        "Keep row"
+    // A click in a range keeps the range.
+    let rows = selected_rows(table.read(cx), cx);
+    let is_range = rows.len() > 1 && rows.contains(&row);
+    let rows = if is_range {
+        rows
     } else {
-        "Delete row"
+        table.update(cx, |table, cx| table.set_selected_cell(row, column, cx));
+        vec![row]
     };
-    let item = |label: &'static str, event: GridEvent| {
+    let grid = table.read(cx).delegate();
+    let is_table = !grid.info.is_empty();
+    let value = grid.value(row, column).cloned();
+    let (editable, can_edit) = (grid.editable, grid.can_edit(row, column));
+    let has_link = grid.links.get(column).copied().unwrap_or(false)
+        && grid
+            .current_value(row, column)
+            .is_some_and(|v| v != Value::Null);
+    let all_deleted = rows.iter().all(|row| grid.changes.is_deleted(*row));
+    let delete = match (all_deleted, rows.len()) {
+        (true, 1) => "Keep row".to_string(),
+        (true, count) => format!("Keep {count} rows"),
+        (false, 1) => "Delete row".to_string(),
+        (false, count) => format!("Delete {count} rows"),
+    };
+    let item = |label: SharedString, event: GridEvent| {
         let table = table.clone();
         PopupMenuItem::new(label).on_click(move |_, _, cx| {
             table.update(cx, |_, cx| cx.emit(event.clone()));
         })
     };
 
-    let copied = text.clone().unwrap_or_default();
-    let copy = PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-    });
-    let menu = menu.item(copy).when(has_filter, |menu| {
-        menu.item(item(
-            "Show only this value",
-            GridEvent::FilterBy(column, text),
+    let menu = menu
+        .item(item("Copy".into(), GridEvent::Copy(CopyFormat::Text)))
+        .item(item("Copy as CSV".into(), GridEvent::Copy(CopyFormat::Csv)))
+        .item(item(
+            "Copy as JSON".into(),
+            GridEvent::Copy(CopyFormat::Json),
         ))
+        .when(is_table, |menu| {
+            menu.item(item(
+                "Copy as INSERT".into(),
+                GridEvent::Copy(CopyFormat::Inserts),
+            ))
+        });
+    let menu = match value {
+        Some(value) if is_table && !is_range => menu
+            .separator()
+            .item(item("Show value".into(), GridEvent::ShowValue))
+            .item(item(
+                "Show only this value".into(),
+                GridEvent::FilterBy(column, value),
+            )),
+        _ => menu,
+    };
+    let menu = menu.when(has_link && !is_range, |menu| {
+        menu.item(item("Go to referenced row".into(), GridEvent::FollowKey))
     });
     if !editable {
         return menu;
     }
     menu.separator()
-        .when(can_edit, |menu| {
-            menu.item(item("Edit", GridEvent::Edit(row, column)))
+        .when(can_edit && !is_range, |menu| {
+            menu.item(item("Edit".into(), GridEvent::Edit(row, column)))
                 .item(item(
-                    "Set to NULL",
+                    "Set to NULL".into(),
                     GridEvent::Set(row, column, NewValue::Null),
                 ))
                 .item(item(
-                    "Set to default",
+                    "Set to default".into(),
                     GridEvent::Set(row, column, NewValue::Default),
                 ))
                 .separator()
         })
-        .item(item(delete, GridEvent::ToggleDelete(row)))
+        .item(item(delete.into(), GridEvent::ToggleDelete(rows)))
 }
 
 #[cfg(test)]

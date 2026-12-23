@@ -4,22 +4,37 @@ use gpui_kit::{Action, App, KeyBinding, Menu, MenuItem, actions};
 actions!(
     tablero,
     [
+        About,
         AddRow,
         CancelEdit,
         CloseWindow,
         CopyCell,
+        CopyCsv,
+        CopyInserts,
+        CopyJson,
+        DeleteQuery,
         DeleteRow,
         EditCell,
         Find,
+        FollowKey,
         GoBack,
+        Hide,
+        HideOthers,
+        Minimize,
         NewQuery,
         OpenPalette,
         Quit,
+        RangeDown,
+        RangeUp,
         RedoChange,
         Refresh,
         RunAll,
         RunQuery,
         Save,
+        SetDefault,
+        SetNull,
+        ShowAll,
+        ShowValue,
         SwitchConnection,
         ToggleTheme,
         UndoChange,
@@ -27,6 +42,11 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| crate::app::quit(cx));
+    cx.on_action(|_: &ToggleTheme, cx| crate::theme::toggle(cx));
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     // `secondary` is Command on macOS and Control on other systems. The keys live as long as the
     // app, so the leak is not a problem.
     fn bind<A: Action>(keys: &str, action: A, context: Option<&str>) -> KeyBinding {
@@ -44,6 +64,12 @@ pub fn init(cx: &mut App) {
         bind("secondary-t", NewQuery, Some("Workspace")),
         bind("secondary-e", NewQuery, Some("Workspace")),
         bind("secondary-w", CloseWindow, None),
+        #[cfg(target_os = "macos")]
+        bind("cmd-h", Hide, None),
+        #[cfg(target_os = "macos")]
+        bind("cmd-alt-h", HideOthers, None),
+        #[cfg(target_os = "macos")]
+        bind("cmd-m", Minimize, None),
         bind("secondary-shift-k", SwitchConnection, Some("Workspace")),
         bind("ctrl-tab", GoBack, Some("Workspace")),
         bind("secondary-[", GoBack, Some("Workspace")),
@@ -54,6 +80,11 @@ pub fn init(cx: &mut App) {
         bind("secondary-z", UndoChange, Some("Grid")),
         bind("secondary-shift-z", RedoChange, Some("Grid")),
         bind("secondary-c", CopyCell, Some("Grid")),
+        bind("space", ShowValue, Some("Grid")),
+        bind("secondary-enter", FollowKey, Some("Grid")),
+        bind("shift-up", RangeUp, Some("Grid > DataTable")),
+        bind("shift-down", RangeDown, Some("Grid > DataTable")),
+        bind("escape", CancelEdit, Some("ValuePanel > Input")),
         bind("enter", EditCell, Some("Grid")),
         bind("backspace", DeleteRow, Some("Grid")),
         bind("delete", DeleteRow, Some("Grid")),
@@ -72,7 +103,13 @@ pub fn init(cx: &mut App) {
         menu(
             "Tablero",
             vec![
+                MenuItem::action("About Tablero", About),
+                MenuItem::separator(),
                 MenuItem::action("Switch Light / Dark", ToggleTheme),
+                MenuItem::separator(),
+                MenuItem::action("Hide Tablero", Hide),
+                MenuItem::action("Hide Others", HideOthers),
+                MenuItem::action("Show All", ShowAll),
                 MenuItem::separator(),
                 MenuItem::action("Quit Tablero", Quit),
             ],
@@ -82,6 +119,7 @@ pub fn init(cx: &mut App) {
             vec![
                 MenuItem::action("New Query", NewQuery),
                 MenuItem::action("Save Changes", Save),
+                MenuItem::action("Delete Query", DeleteQuery),
                 MenuItem::separator(),
                 MenuItem::action("Close Window", CloseWindow),
                 MenuItem::action("Switch Connection", SwitchConnection),
@@ -100,14 +138,31 @@ pub fn init(cx: &mut App) {
             ],
         ),
         menu(
+            "Row",
+            vec![
+                MenuItem::action("Add Row", AddRow),
+                MenuItem::action("Delete Row", DeleteRow),
+                MenuItem::separator(),
+                MenuItem::action("Show Value", ShowValue),
+                MenuItem::action("Set to NULL", SetNull),
+                MenuItem::action("Set to Default", SetDefault),
+                MenuItem::separator(),
+                MenuItem::action("Copy as CSV", CopyCsv),
+                MenuItem::action("Copy as JSON", CopyJson),
+                MenuItem::action("Copy as INSERT", CopyInserts),
+            ],
+        ),
+        menu(
             "Go",
             vec![
                 MenuItem::action("Open Anything", OpenPalette),
                 MenuItem::action("Filter", Find),
                 MenuItem::action("Refresh", Refresh),
                 MenuItem::separator(),
+                MenuItem::action("Go to Referenced Row", FollowKey),
                 MenuItem::action("Back", GoBack),
             ],
         ),
+        menu("Window", vec![MenuItem::action("Minimize", Minimize)]),
     ]);
 }

@@ -1,10 +1,17 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
+use tokio::sync::Mutex;
 
 use crate::{
-    ColumnInfo, ConnectionConfig, DbObject, Dialect, Error, Result, ResultSet, TableRef,
-    tunnel::Tunnel,
+    ColumnInfo, ConnectionConfig, DbObject, Dialect, Error, ForeignKey, Result, ResultSet,
+    SafeMode, TableRef, sql, tunnel::Tunnel,
 };
 
 mod mysql;
@@ -12,35 +19,247 @@ mod postgres;
 mod sqlite;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// After this time without work, the server or the network can have closed the session.
+const IDLE: Duration = Duration::from_secs(30);
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One session on one server.
 #[async_trait]
-pub trait Driver: Send + Sync {
-    fn dialect(&self) -> Dialect;
-
+trait Driver: Send + Sync {
     async fn version(&self) -> Result<String>;
 
     async fn objects(&self) -> Result<Vec<DbObject>>;
 
     async fn columns(&self, table: &TableRef) -> Result<Vec<ColumnInfo>>;
 
-    /// Runs one statement. Keeps a maximum of `max_rows` rows.
-    async fn query(&self, sql: &str, max_rows: usize) -> Result<ResultSet>;
+    async fn foreign_keys(&self, table: &TableRef) -> Result<Vec<ForeignKey>>;
 
-    /// Runs all statements in one transaction. Each one must change exactly one row. If one
-    /// statement fails, no statement has an effect.
+    /// Runs one statement. Keeps a maximum of `max_rows` rows. If `stop_early` is set, it stops the
+    /// server at the limit. Without it, it reads the other rows and drops them.
+    async fn query(&self, sql: &str, max_rows: usize, stop_early: bool) -> Result<ResultSet>;
+
     async fn commit(&self, statements: &[String]) -> Result<()>;
 
-    /// Stops the statement that runs now.
     async fn cancel(&self) -> Result<()>;
 }
+
+/// For a query that must run to its end.
+const NO_STOP: Option<fn() -> std::future::Ready<()>> = None;
 
 /// The address to open. It is different from the host in the config if there is an SSH tunnel.
 struct Endpoint {
     tunnel: Option<Tunnel>,
 }
 
-pub async fn connect(config: &ConnectionConfig, password: Option<&str>) -> Result<Arc<dyn Driver>> {
+/// A session that opens again after the server or the network closed it.
+///
+/// It never runs a statement of the user again, because the first one can have had an effect.
+pub struct Connection {
+    config: ConnectionConfig,
+    password: Option<String>,
+    session: Mutex<Option<Arc<dyn Driver>>>,
+    last_use: std::sync::Mutex<Instant>,
+    running: AtomicUsize,
+    /// `true` from the start of a statement until its end. It stays `true` if the caller dropped
+    /// the statement, because the server can still work on it.
+    unfinished: AtomicBool,
+    committing: AtomicBool,
+    in_transaction: AtomicBool,
+}
+
+/// Counts the statements that run now, also if the future goes away.
+struct Running<'a>(&'a Connection);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        *self.0.last_use.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        self.0.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Opens a connection. An error in the address or in the password comes back immediately.
+pub async fn connect(config: &ConnectionConfig, password: Option<&str>) -> Result<Arc<Connection>> {
+    let connection = Connection::closed(config, password);
+    connection.session().await?;
+    Ok(connection)
+}
+
+impl Connection {
+    /// A connection that opens with its first statement.
+    pub fn closed(config: &ConnectionConfig, password: Option<&str>) -> Arc<Self> {
+        Arc::new(Self {
+            config: config.clone(),
+            password: password.map(Into::into),
+            session: Mutex::new(None),
+            last_use: std::sync::Mutex::new(Instant::now()),
+            running: AtomicUsize::new(0),
+            unfinished: AtomicBool::new(false),
+            committing: AtomicBool::new(false),
+            in_transaction: AtomicBool::new(false),
+        })
+    }
+
+    pub fn dialect(&self) -> Dialect {
+        self.config.dialect
+    }
+
+    /// `true` while a statement runs or waits.
+    pub fn is_busy(&self) -> bool {
+        self.running.load(Ordering::SeqCst) > 0
+    }
+
+    /// `true` if the user started a transaction and did not end it.
+    pub fn in_transaction(&self) -> bool {
+        self.in_transaction.load(Ordering::SeqCst)
+    }
+
+    fn start(&self) -> Running<'_> {
+        self.running.fetch_add(1, Ordering::SeqCst);
+        Running(self)
+    }
+
+    async fn session(&self) -> Result<Arc<dyn Driver>> {
+        let mut session = self.session.lock().await;
+        if let Some(session) = &*session {
+            return Ok(session.clone());
+        }
+        let opened = open(&self.config, self.password.as_deref()).await?;
+        *session = Some(opened.clone());
+        Ok(opened)
+    }
+
+    /// The session, after a check that the server still answers.
+    async fn live_session(&self) -> Result<Arc<dyn Driver>> {
+        let session = self.session().await?;
+        let is_old = {
+            let last_use = self.last_use.lock().unwrap_or_else(|e| e.into_inner());
+            last_use.elapsed() > IDLE
+        };
+        // A session that works on another statement answers late, but it is not lost.
+        if !is_old || self.running.load(Ordering::SeqCst) > 1 {
+            return Ok(session);
+        }
+        match tokio::time::timeout(PING_TIMEOUT, session.version()).await {
+            Ok(Ok(_)) => Ok(session),
+            _ => {
+                self.lose().await;
+                self.session().await
+            }
+        }
+    }
+
+    async fn lose(&self) {
+        *self.session.lock().await = None;
+    }
+
+    /// Notes a lost session, so the next statement opens a new one.
+    async fn check<T>(&self, result: Result<T>) -> Result<T> {
+        if matches!(result, Err(Error::ConnectionLost | Error::UnknownCommit)) {
+            self.lose().await;
+            self.in_transaction.store(false, Ordering::SeqCst);
+        }
+        result
+    }
+
+    /// Runs a read of Tablero. It has no effect on the server, so it can run a second time.
+    async fn read<T, F: Future<Output = Result<T>> + Send>(
+        &self,
+        work: impl Fn(Arc<dyn Driver>) -> F + Send + Sync,
+    ) -> Result<T> {
+        let _running = self.start();
+        let session = self.live_session().await?;
+        match self.check(work(session).await).await {
+            Err(Error::ConnectionLost) => {
+                let session = self.session().await?;
+                self.check(work(session).await).await
+            }
+            result => result,
+        }
+    }
+
+    pub async fn version(&self) -> Result<String> {
+        self.read(|session| async move { session.version().await })
+            .await
+    }
+
+    pub async fn objects(&self) -> Result<Vec<DbObject>> {
+        self.read(|session| async move { session.objects().await })
+            .await
+    }
+
+    pub async fn columns(&self, table: &TableRef) -> Result<Vec<ColumnInfo>> {
+        self.read(|session| async move { session.columns(table).await })
+            .await
+    }
+
+    pub async fn foreign_keys(&self, table: &TableRef) -> Result<Vec<ForeignKey>> {
+        self.read(|session| async move { session.foreign_keys(table).await })
+            .await
+    }
+
+    /// Runs one statement. Keeps a maximum of `max_rows` rows.
+    pub async fn query(&self, sql: &str, max_rows: usize) -> Result<ResultSet> {
+        let _running = self.start();
+        let session = if self.in_transaction() {
+            // A new session does not have the changes of the transaction, so do not change to it
+            // without an error.
+            self.session().await?
+        } else {
+            self.live_session().await?
+        };
+        // A stop is an error for the server, and an error ends the work of a transaction.
+        let stop_early = !self.in_transaction() && !sql::risk(sql, self.dialect()).writes;
+        self.unfinished.store(true, Ordering::SeqCst);
+        let result = session.query(sql, max_rows, stop_early).await;
+        self.unfinished.store(false, Ordering::SeqCst);
+        // A read-only connection ends its transaction after each statement.
+        if result.is_ok()
+            && self.config.safe_mode != SafeMode::ReadOnly
+            && let Some(open) = sql::transaction_after(sql, self.dialect())
+        {
+            self.in_transaction.store(open, Ordering::SeqCst);
+        }
+        self.check(result).await
+    }
+
+    /// Runs all statements in one transaction. Each one must change exactly one row. If one
+    /// statement fails, no statement has an effect.
+    pub async fn commit(&self, statements: &[String]) -> Result<()> {
+        let _running = self.start();
+        let session = self.live_session().await?;
+        self.committing.store(true, Ordering::SeqCst);
+        let result = session.commit(statements).await;
+        self.committing.store(false, Ordering::SeqCst);
+        self.check(result).await
+    }
+
+    /// `true` if the caller dropped a statement before its end.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.unfinished.load(Ordering::SeqCst) && !self.is_busy()
+    }
+
+    /// Stops the work on the server and closes the session.
+    pub(crate) async fn stop(&self) -> Result<()> {
+        match self.session.lock().await.take() {
+            Some(session) => session.cancel().await,
+            None => Ok(()),
+        }
+    }
+
+    /// Stops the statement that runs now. It does not stop a commit.
+    pub async fn cancel(&self) -> Result<()> {
+        if !self.is_busy() || self.committing.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let session = self.session.lock().await.clone();
+        match session {
+            Some(session) => session.cancel().await,
+            None => Ok(()),
+        }
+    }
+}
+
+async fn open(config: &ConnectionConfig, password: Option<&str>) -> Result<Arc<dyn Driver>> {
     if config.dialect == Dialect::Sqlite {
         return Ok(Arc::new(sqlite::Sqlite::open(config).await?));
     }
@@ -70,4 +289,28 @@ fn check_affected(actual: u64, statement: &str) -> Result<()> {
         actual,
         statement: statement.into(),
     })
+}
+
+/// Joins the rows of a catalog query, one for each column, into foreign keys. The order of a row
+/// is: name of the key, column, schema, table, referenced column.
+fn group_foreign_keys(
+    rows: impl IntoIterator<Item = (String, String, Option<String>, String, String)>,
+) -> Vec<ForeignKey> {
+    let mut keys: Vec<(String, ForeignKey)> = Vec::new();
+    for (name, column, schema, table, referenced) in rows {
+        if keys.last().is_none_or(|(last, _)| *last != name) {
+            let table = TableRef::new(schema.as_deref(), &table);
+            let key = ForeignKey {
+                columns: Vec::new(),
+                table,
+                references: Vec::new(),
+            };
+            keys.push((name, key));
+        }
+        if let Some((_, key)) = keys.last_mut() {
+            key.columns.push(column);
+            key.references.push(referenced);
+        }
+    }
+    keys.into_iter().map(|(_, key)| key).collect()
 }

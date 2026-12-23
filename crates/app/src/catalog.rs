@@ -9,7 +9,7 @@ use std::{
 use gpui_kit::component::input::{CompletionProvider, Rope};
 use gpui_kit::{App, Task, Window};
 use lsp_types::{CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse};
-use tablero_core::{ColumnInfo, DbObject, TableRef};
+use tablero_core::{ColumnInfo, DbObject, Dialect, TableRef, sql::ends_in_comment_or_text};
 
 const KEYWORDS: &[&str] = &[
     "SELECT",
@@ -118,11 +118,6 @@ impl Catalog {
     }
 
     fn suggest(&self, text: &str, before: &str) -> Vec<Suggestion> {
-        // In a comment, Enter must add a line. It must not accept a suggestion.
-        let line = before.rsplit('\n').next().unwrap_or(before);
-        if line.contains("--") {
-            return Vec::new();
-        }
         let head = before.trim_end_matches(is_word);
         let prefix = before[head.len()..].to_lowercase();
         let columns = |table: &TableRef| {
@@ -167,6 +162,26 @@ impl Catalog {
     }
 }
 
+/// The text that replaces the word, if it is different from the name. The server can contain a name
+/// with SQL in it, so a name that is not plain needs quotes.
+fn insert_text(item: &Suggestion, dialect: Dialect) -> Option<String> {
+    let mut chars = item.label.chars();
+    let is_plain = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    let is_reserved = KEYWORDS.contains(&item.label.to_uppercase().as_str());
+    // PostgreSQL changes a name without quotes to lowercase. The other databases accept each case.
+    let is_mixed = dialect != Dialect::Postgres
+        && item.label.starts_with(|c: char| c.is_ascii_alphabetic())
+        && item
+            .label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let is_name = item.kind != CompletionItemKind::KEYWORD;
+    (is_name && (is_reserved || !(is_plain || is_mixed))).then(|| dialect.quote_ident(&item.label))
+}
+
 fn table_suggestion(object: &DbObject) -> Suggestion {
     Suggestion {
         label: object.table.name.clone(),
@@ -175,7 +190,7 @@ fn table_suggestion(object: &DbObject) -> Suggestion {
     }
 }
 
-pub struct Completions(pub SharedCatalog);
+pub struct Completions(pub SharedCatalog, pub Dialect);
 
 impl CompletionProvider for Completions {
     fn completions(
@@ -188,8 +203,13 @@ impl CompletionProvider for Completions {
     ) -> Task<gpui_kit::Result<CompletionResponse>> {
         let text = text.to_string();
         let before = text.get(..offset).unwrap_or(&text);
+        // In a comment, Enter must add a line. It must not accept a suggestion.
+        if ends_in_comment_or_text(before, self.1) {
+            return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
+        }
         let items = self.0.borrow().suggest(&text, before);
         let items = items.into_iter().map(|item| CompletionItem {
+            insert_text: insert_text(&item, self.1),
             label: item.label,
             detail: item.detail,
             kind: Some(item.kind),
@@ -219,7 +239,7 @@ mod tests {
             data_type: "text".into(),
             nullable: true,
             default: None,
-            primary_key: false,
+            primary_key: None,
         };
         Catalog {
             objects: ["users", "orders"]
@@ -243,12 +263,6 @@ mod tests {
     }
 
     #[test]
-    fn suggests_nothing_in_a_comment() {
-        assert!(labels("-- Late ord|").is_empty());
-        assert!(!labels("-- Late\nselect * from ord|").is_empty());
-    }
-
-    #[test]
     fn suggests_the_columns_of_an_alias() {
         for sql in [
             "select u.| from users u",
@@ -259,6 +273,27 @@ mod tests {
         }
         assert_eq!(labels("select u.em| from public.users u"), ["email"]);
         assert!(labels("select x.| from users u").is_empty());
+    }
+
+    #[test]
+    fn a_name_that_is_not_plain_gets_quotes() {
+        let inserted = |label: &str, dialect| {
+            let item = Suggestion {
+                label: label.into(),
+                detail: None,
+                kind: CompletionItemKind::CLASS,
+            };
+            insert_text(&item, dialect)
+        };
+        assert_eq!(inserted("users_2", Dialect::Postgres), None);
+        assert_eq!(inserted("Users", Dialect::Postgres).unwrap(), "\"Users\"");
+        assert_eq!(inserted("Users", Dialect::Sqlite), None);
+        assert_eq!(inserted("order by", Dialect::MySql).unwrap(), "`order by`");
+        assert_eq!(inserted("end", Dialect::Postgres).unwrap(), "\"end\"");
+        assert_eq!(
+            inserted("a; select 1 --", Dialect::Postgres).unwrap(),
+            "\"a; select 1 --\""
+        );
     }
 
     #[test]

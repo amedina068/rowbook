@@ -3,6 +3,7 @@
 use std::{
     ops::Range,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -11,17 +12,17 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, FocusableExt as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Editor, EditorState, InputEvent},
+    input::{self, Editor, EditorState, InputEvent},
     resizable::{resizable_panel, v_resizable},
     spinner::Spinner,
     tab::{Tab, TabBar},
-    table::{DataTable, TableSelection, TableState},
+    table::{DataTable, TableEvent, TableState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tablero_core::{
-    Dialect, ResultSet,
+    Connection, Dialect, ResultSet,
     config::Decision,
     queries::title,
     sql::{split, statement_at},
@@ -30,8 +31,8 @@ use tablero_core::{
 use crate::{
     actions::*,
     catalog::{Completions, SharedCatalog},
-    dialogs,
-    grid::GridDelegate,
+    dialogs::{self, Review},
+    grid::{CopyFormat, GridDelegate, GridEvent, copy_rows, next_range_end, select_range},
     runtime,
     ui::content_bar,
     welcome::Session,
@@ -62,6 +63,7 @@ impl EventEmitter<SqlChanged> for QueryTab {}
 
 pub struct QueryTab {
     session: Session,
+    connection: Arc<Connection>,
     catalog: SharedCatalog,
     editor: Entity<EditorState>,
     title: SharedString,
@@ -70,8 +72,13 @@ pub struct QueryTab {
     selected: usize,
     /// The number of statements that are complete, and the number of all statements.
     progress: Option<(usize, usize)>,
+    /// The user stopped the script, so its next statement must not start.
+    stopped: bool,
     run: Option<Task<()>>,
     columns: Option<Task<()>>,
+    /// The first row of a range.
+    anchor: usize,
+    grid_events: Vec<Subscription>,
     _events: Subscription,
 }
 
@@ -83,6 +90,8 @@ impl QueryTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let dialect = session.config.dialect;
+        let connection = session.separate();
         let editor = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
                 .language("sql")
@@ -90,7 +99,8 @@ impl QueryTab {
                 .soft_wrap(false)
                 .placeholder("Write SQL here")
                 .default_value(sql.clone());
-            editor.lsp_mut().completion_provider = Some(Rc::new(Completions(catalog.clone())));
+            editor.lsp_mut().completion_provider =
+                Some(Rc::new(Completions(catalog.clone(), dialect)));
             editor
         });
         let events = cx.subscribe(&editor, |this, _, event, cx| {
@@ -100,16 +110,20 @@ impl QueryTab {
             }
         });
         let mut tab = Self {
-            statements: split(&sql, session.editor.dialect()).len(),
+            statements: split(&sql, dialect).len(),
             title: title(&sql).to_string().into(),
             session,
+            connection,
             catalog,
             editor,
             results: Vec::new(),
             selected: 0,
             progress: None,
+            stopped: false,
             run: None,
             columns: None,
+            anchor: 0,
+            grid_events: Vec::new(),
             _events: events,
         };
         tab.load_columns(cx);
@@ -176,7 +190,7 @@ impl QueryTab {
     }
 
     fn dialect(&self) -> Dialect {
-        self.session.editor.dialect()
+        self.session.config.dialect
     }
 
     fn run_current(&mut self, _: &RunQuery, window: &mut Window, cx: &mut Context<Self>) {
@@ -227,10 +241,19 @@ impl QueryTab {
             Decision::Confirm { no_where } => {
                 let warning = no_where
                     .then(|| "There is no WHERE. This changes all rows of the table.".into());
-                let title = format!("Run on {}?", self.session.config.title());
-                let sql = format!("{};", statements.join(";\n\n"));
+                let title = match statements.len() {
+                    1 => "Run this statement?".to_string(),
+                    count => format!("Run {count} statements?"),
+                };
                 let this = cx.entity();
-                dialogs::confirm_sql(title, warning, sql, "Run", window, cx, move |window, cx| {
+                let review = Review {
+                    title,
+                    connection: self.session.config.clone(),
+                    warning,
+                    statements: format!("{};", statements.join(";\n\n")),
+                    button: "Run",
+                };
+                dialogs::confirm_sql(review, window, cx, move |window, cx| {
                     this.update(cx, |this, cx| this.execute(statements, window, cx));
                 });
             }
@@ -240,10 +263,12 @@ impl QueryTab {
     fn execute(&mut self, statements: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         let total = statements.len();
         self.results.clear();
+        self.grid_events.clear();
         self.selected = 0;
+        self.stopped = false;
         self.progress = Some((0, total));
         cx.notify();
-        let driver = self.session.editor.clone();
+        let driver = self.connection.clone();
         self.run = Some(cx.spawn_in(window, async move |this, cx| {
             for (index, statement) in statements.into_iter().enumerate() {
                 let driver = driver.clone();
@@ -254,16 +279,17 @@ impl QueryTab {
                 let failed = result.is_err();
                 let updated = this.update_in(cx, |this, window, cx| {
                     let output = match result {
-                        Ok(result) => Self::output(result, window, cx),
+                        Ok(result) => this.output(result, window, cx),
                         Err(error) => Output::Error(error.to_string().into()),
                     };
                     this.results.push(Finished { output, elapsed });
                     this.selected = index;
                     this.progress = Some((index + 1, total));
                     cx.notify();
+                    this.stopped
                 });
                 // The next statement can depend on this one.
-                if failed || updated.is_err() {
+                if failed || updated.unwrap_or(true) {
                     break;
                 }
             }
@@ -274,7 +300,7 @@ impl QueryTab {
         }));
     }
 
-    fn output(result: ResultSet, window: &mut Window, cx: &mut Context<Self>) -> Output {
+    fn output(&mut self, result: ResultSet, window: &mut Window, cx: &mut Context<Self>) -> Output {
         if let Some(count) = result.affected {
             return Output::Changed(count);
         }
@@ -287,7 +313,21 @@ impl QueryTab {
                 .row_header(false)
                 .col_selectable(false)
                 .loop_selection(false)
+                .multiple(true)
         });
+        self.grid_events = vec![
+            cx.subscribe_in(&grid, window, |this, _, event: &GridEvent, window, cx| {
+                this.on_grid_event(event, window, cx);
+            }),
+            cx.subscribe(&grid, |this, _, event: &TableEvent, _| {
+                if let TableEvent::SelectCell(row, _) = event {
+                    this.anchor = *row;
+                }
+            }),
+        ]
+        .into_iter()
+        .chain(std::mem::take(&mut self.grid_events))
+        .collect();
         Output::Rows {
             grid,
             count,
@@ -295,8 +335,21 @@ impl QueryTab {
         }
     }
 
+    /// `true` if a transaction of the user has no end yet.
+    pub fn in_transaction(&self) -> bool {
+        self.connection.in_transaction()
+    }
+
+    /// Ends the transaction that the user started.
+    fn end_transaction(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.progress.is_none() {
+            self.execute(vec![sql.into()], window, cx);
+        }
+    }
+
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let driver = self.session.editor.clone();
+        self.stopped = true;
+        let driver = self.connection.clone();
         let work = runtime::run(async move { driver.cancel().await });
         cx.spawn_in(window, async move |_, cx| {
             if let Err(error) = work.await {
@@ -306,18 +359,43 @@ impl QueryTab {
         .detach();
     }
 
-    fn copy(&mut self, _: &CopyCell, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(Finished {
-            output: Output::Rows { grid, .. },
-            ..
-        }) = self.results.get(self.selected)
-        else {
+    fn grid(&self) -> Option<Entity<TableState<GridDelegate>>> {
+        match &self.results.get(self.selected)?.output {
+            Output::Rows { grid, .. } => Some(grid.clone()),
+            _ => None,
+        }
+    }
+
+    fn copy(&mut self, format: CopyFormat, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(grid) = self.grid() else {
             return;
         };
-        let grid = grid.read(cx);
-        if let TableSelection::Cell(row, column) = grid.selection() {
-            let text = grid.delegate().text(row, column).unwrap_or_default();
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if let Err(error) = copy_rows(&grid, format, None, cx) {
+            window.push_notification(error.to_string(), cx);
+        }
+    }
+
+    fn on_grid_event(&mut self, event: &GridEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            GridEvent::Copy(format) => self.copy(*format, window, cx),
+            GridEvent::SelectTo(row) => self.select_to(*row, cx),
+            _ => {}
+        }
+    }
+
+    fn select_to(&mut self, row: usize, cx: &mut Context<Self>) {
+        let anchor = self.anchor;
+        if let Some(grid) = self.grid() {
+            grid.update(cx, |grid, cx| select_range(grid, anchor, row, cx));
+        }
+    }
+
+    fn move_range(&mut self, down: bool, cx: &mut Context<Self>) {
+        let row = self
+            .grid()
+            .and_then(|grid| next_range_end(grid.read(cx), down));
+        if let Some(row) = row {
+            self.select_to(row, cx);
         }
     }
 
@@ -356,8 +434,32 @@ impl QueryTab {
             .label("Run all")
             .tooltip_with_action("Run all statements", &RunAll, Some("QueryTab"))
             .on_click(cx.listener(|this, _, window, cx| this.run_all(&RunAll, window, cx)));
+        let is_open = self.in_transaction() && self.progress.is_none();
+        let commit = Button::new("commit")
+            .outline()
+            .small()
+            .label("Commit")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.end_transaction("COMMIT", window, cx);
+            }));
+        let roll_back = Button::new("roll-back")
+            .ghost()
+            .small()
+            .label("Roll back")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.end_transaction("ROLLBACK", window, cx);
+            }));
+        let theme = cx.theme();
+        let transaction = h_flex()
+            .gap_1()
+            .child(div().size_2().rounded_full().bg(theme.warning))
+            .child(div().px_1().text_sm().child("Transaction open"))
+            .child(roll_back)
+            .child(commit)
+            .child(div().w_px().h_4().mx_2().bg(theme.border));
         let actions = h_flex()
             .gap_1()
+            .when(is_open, |this| this.child(transaction))
             .when(self.statements > 1 && self.progress.is_none(), |this| {
                 this.child(run_all)
             })
@@ -387,7 +489,14 @@ impl QueryTab {
                 Output::Rows { grid, .. } => div()
                     .key_context("Grid")
                     .size_full()
-                    .on_action(cx.listener(Self::copy))
+                    .on_action(cx.listener(|this, _: &CopyCell, window, cx| {
+                        this.copy(CopyFormat::Text, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &input::Copy, window, cx| {
+                        this.copy(CopyFormat::Text, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &RangeUp, _, cx| this.move_range(false, cx)))
+                    .on_action(cx.listener(|this, _: &RangeDown, _, cx| this.move_range(true, cx)))
                     .child(
                         DataTable::new(grid)
                             .xsmall()
@@ -472,6 +581,12 @@ impl Render for QueryTab {
             .size_full()
             .on_action(cx.listener(Self::run_current))
             .on_action(cx.listener(Self::run_all))
+            .on_action(cx.listener(|this, _: &CopyCsv, window, cx| {
+                this.copy(CopyFormat::Csv, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyJson, window, cx| {
+                this.copy(CopyFormat::Json, window, cx);
+            }))
             .child(self.render_bar(cx))
             .child(div().flex_1().min_h_0().child(content))
     }

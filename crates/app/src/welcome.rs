@@ -12,35 +12,41 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tablero_core::{
-    ConnectionConfig, ConnectionStore, Dialect, Driver, Result, SafeMode, Uuid, connect, secrets,
+    Connection, ConnectionConfig, ConnectionStore, Dialect, Result, SafeMode, Uuid, connect,
+    secrets,
 };
 
 use crate::{
     form::{ConnectionForm, FormEvent},
     runtime,
+    ui::color_mark,
 };
 
-/// One open connection. The editor has its own session, so a slow query does not block the
-/// tables, and an open transaction in the editor does not mix with the changes in the grid.
+/// One database. The tables share the session `browse`. Each query has its own session, so a slow
+/// query blocks nothing, and its transaction does not mix with the changes in the grid.
 #[derive(Clone)]
 pub struct Session {
     pub config: ConnectionConfig,
-    pub browse: Arc<dyn Driver>,
-    pub editor: Arc<dyn Driver>,
+    pub browse: Arc<Connection>,
     pub version: String,
+    password: Option<String>,
 }
 
 impl Session {
     pub async fn open(config: ConnectionConfig, password: Option<String>) -> Result<Self> {
         let browse = connect(&config, password.as_deref()).await?;
-        let editor = connect(&config, password.as_deref()).await?;
         let version = browse.version().await?;
         Ok(Self {
             config,
             browse,
-            editor,
             version,
+            password,
         })
+    }
+
+    /// Another session on the same database. It opens with its first statement.
+    pub fn separate(&self) -> Arc<Connection> {
+        Connection::closed(&self.config, self.password.as_deref())
     }
 }
 
@@ -305,6 +311,7 @@ impl Welcome {
         };
         let title = h_flex()
             .gap_2()
+            .children(color_mark(config, cx))
             .child(div().text_sm().font_medium().child(config.title()))
             .when(config.safe_mode == SafeMode::ReadOnly, |this| {
                 this.child(
@@ -325,8 +332,6 @@ impl Welcome {
                 config.subtitle()
             ));
         let menu = div()
-            .invisible()
-            .group_hover(group.clone(), |this| this.visible())
             // A click on the menu must not open the connection.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(Self::row_menu(config, cx));
@@ -339,7 +344,9 @@ impl Welcome {
             // The Tab key selects a connection, and Enter opens it.
             .focusable()
             .tab_index(0)
-            .focus_visible(|this| this.bg(theme.accent))
+            .focus_visible(|this| this.bg(theme.accent).border_color(theme.ring))
+            .border_1()
+            .border_color(transparent_black())
             .group(group)
             .w_full()
             .px_3()

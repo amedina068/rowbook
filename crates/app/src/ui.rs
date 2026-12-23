@@ -2,9 +2,16 @@
 
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _, TitleBar, h_flex};
 use gpui_kit::*;
+use tablero_core::ConnectionConfig;
 
 /// The height of the bars at the top. The window buttons of macOS are in the center of this height.
 pub const BAR_HEIGHT: Pixels = px(48.);
+
+/// The colored mark of a connection. A connection without a color has no mark.
+pub fn color_mark(config: &ConnectionConfig, cx: &App) -> Option<Div> {
+    let color = crate::theme::mark(config.color?, cx);
+    Some(div().size_2().flex_shrink_0().rounded_full().bg(color))
+}
 
 /// The bar at the top of the content: what is open on the left, and what the user can do on the
 /// right. It also moves the window.

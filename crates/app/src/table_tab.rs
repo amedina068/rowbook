@@ -1,28 +1,40 @@
 //! One open table: its rows, its filters, and its staged changes.
 
+mod filters;
+mod value_panel;
+
+use std::sync::Arc;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, FocusableExt as _, Icon, Selectable as _, Sizable as _,
-    WindowExt as _,
+    StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{self, Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
+    resizable::{h_resizable, resizable_panel},
     table::{DataTable, TableEvent, TableSelection, TableState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tablero_core::{
-    ChangeSet, ColumnInfo, DbObject, Filter, FilterOp, NewValue, ObjectKind, ResultSet, SafeMode,
-    Sort, TableQuery,
+    ChangeSet, ColumnInfo, Connection, DbObject, Error, Filter, FilterOp, ForeignKey, NewValue,
+    ObjectKind, ResultSet, SafeMode, Sort, TableQuery, TableRef, Value,
 };
+
+use filters::FilterRow;
+use value_panel::ValuePanel;
 
 use crate::{
     actions::*,
     catalog::SharedCatalog,
-    dialogs,
-    grid::{CellEditor, GridDelegate, GridEvent},
+    dialogs::{self, Review, Unsaved},
+    grid::{
+        CellEditor, CopyFormat, GridDelegate, GridEvent, copy_rows, next_range_end, select_range,
+        selected_rows,
+    },
     runtime,
     ui::content_bar,
     welcome::Session,
@@ -30,16 +42,26 @@ use crate::{
 
 /// The number of rows that one scroll to the end adds.
 const PAGE: usize = 300;
+pub const SAVING: &str = "The save is not complete. Try again in a moment.";
+/// A longer text opens in the panel.
+const MAX_INLINE: usize = 200;
 /// A reload of more rows is slow.
 const MAX_RELOAD: usize = 3000;
 
-struct FilterRow {
-    /// `None` is a condition in SQL.
-    column: Option<String>,
-    op: FilterOp,
-    value: Entity<InputState>,
-    _events: Subscription,
+/// The answer of the server to one load.
+struct Page {
+    columns: Vec<ColumnInfo>,
+    foreign_keys: Vec<ForeignKey>,
+    result: ResultSet,
 }
+
+/// The user wants to see the row that a foreign key names.
+pub struct OpenRow {
+    pub table: TableRef,
+    pub values: Vec<(String, Value)>,
+}
+
+impl EventEmitter<OpenRow> for TableTab {}
 
 pub struct TableTab {
     session: Session,
@@ -49,6 +71,11 @@ pub struct TableTab {
     grid: Entity<TableState<GridDelegate>>,
     filters: Vec<FilterRow>,
     show_filters: bool,
+    show_panel: bool,
+    panel: Option<ValuePanel>,
+    foreign_keys: Option<Vec<ForeignKey>>,
+    /// The first row of a range. The other end is the selected row.
+    anchor: usize,
     total: Option<u64>,
     counting: bool,
     loading: bool,
@@ -56,7 +83,8 @@ pub struct TableTab {
     error: Option<SharedString>,
     load: Option<Task<()>>,
     more: Option<Task<()>>,
-    count: Option<Task<()>>,
+    /// A count of a large table is slow, so it has its own session.
+    count: Option<(Arc<Connection>, Task<()>)>,
     editor_events: Option<Subscription>,
     _events: Vec<Subscription>,
 }
@@ -75,6 +103,7 @@ impl TableTab {
                 .row_header(false)
                 .col_selectable(false)
                 .loop_selection(false)
+                .multiple(true)
         });
         let events = vec![
             cx.subscribe_in(
@@ -83,6 +112,15 @@ impl TableTab {
                 |this, _, event: &TableEvent, window, cx| match event {
                     TableEvent::DoubleClickedCell(row, column) => {
                         this.edit(*row, *column, window, cx);
+                    }
+                    TableEvent::SelectCell(row, _) => {
+                        this.anchor = *row;
+                        this.keep_panel(window, cx);
+                        this.update_panel(window, cx);
+                    }
+                    TableEvent::SelectRow(_) | TableEvent::ClearSelection => {
+                        this.keep_panel(window, cx);
+                        this.update_panel(window, cx);
                     }
                     TableEvent::ColumnWidthsChanged(widths) => {
                         let grid = this.grid.clone();
@@ -103,6 +141,10 @@ impl TableTab {
             grid,
             filters: Vec::new(),
             show_filters: false,
+            show_panel: false,
+            panel: None,
+            foreign_keys: None,
+            anchor: 0,
             total: None,
             counting: false,
             loading: false,
@@ -123,7 +165,17 @@ impl TableTab {
     }
 
     pub fn change_count(&self, cx: &App) -> usize {
-        self.grid.read(cx).delegate().changes.len()
+        let grid = self.grid.read(cx).delegate();
+        let is_typing = grid.editor.as_ref().is_some_and(|editor| {
+            let before = grid.text(editor.row, editor.column).unwrap_or_default();
+            *editor.input.read(cx).value() != before
+        });
+        let is_typing = is_typing || self.panel.as_ref().is_some_and(|p| p.is_changed(cx));
+        grid.changes.len() + usize::from(is_typing)
+    }
+
+    pub fn is_saving(&self) -> bool {
+        self.saving
     }
 
     #[cfg(test)]
@@ -136,7 +188,7 @@ impl TableTab {
             Some("Read-only connection")
         } else if self.object.kind == ObjectKind::View {
             Some("Views are read-only")
-        } else if !columns.is_empty() && !columns.iter().any(|column| column.primary_key) {
+        } else if !columns.is_empty() && !columns.iter().any(ColumnInfo::is_key) {
             Some("Read-only: no primary key")
         } else {
             None
@@ -150,43 +202,64 @@ impl TableTab {
         }
     }
 
+    #[cfg(test)]
+    pub fn error(&self) -> Option<SharedString> {
+        self.error.clone()
+    }
+
     pub fn is_idle(&self) -> bool {
         !self.loading && !self.saving
     }
 
+    /// Reads the rows after `last`, or the first rows.
     fn fetch(
         &self,
         offset: usize,
+        last: Option<Vec<Value>>,
         limit: usize,
-    ) -> impl Future<Output = tablero_core::Result<(Vec<ColumnInfo>, ResultSet)>> + use<> {
+    ) -> impl Future<Output = tablero_core::Result<Page>> + use<> {
         let driver = self.session.browse.clone();
         let query = TableQuery {
             offset,
+            after: last,
             // One more row shows if there are more.
             limit: limit + 1,
             ..self.query.clone()
         };
+        let known_keys = self.foreign_keys.clone();
         runtime::run(async move {
             let columns = driver.columns(&query.table).await?;
             let sql = query.select(driver.dialect(), &columns)?;
             let result = driver.query(&sql, query.limit).await?;
-            Ok((columns, result))
+            // The rows are useful also if the server does not show its foreign keys.
+            let foreign_keys = match known_keys {
+                Some(keys) => keys,
+                None => driver.foreign_keys(&query.table).await.unwrap_or_default(),
+            };
+            Ok(Page {
+                columns,
+                foreign_keys,
+                result,
+            })
         })
     }
 
     /// Reads the rows again from the first one. The grid keeps its position.
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loading {
+            self.stop_load();
+        }
         self.loading = true;
         self.error = None;
         self.more = None;
         cx.notify();
         let shown = self.grid.read(cx).delegate().rows.len();
         let limit = shown.clamp(PAGE, MAX_RELOAD);
-        let work = self.fetch(0, limit);
+        let work = self.fetch(0, None, limit);
         // A new load replaces the old one, so an old answer cannot replace a new one.
         self.load = Some(cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
-            _ = this.update(cx, |this, cx| {
+            _ = this.update_in(cx, |this, window, cx| {
                 this.loading = false;
                 if std::mem::take(&mut this.saving) {
                     // The database has these changes now. If the reload failed, a second save must
@@ -194,7 +267,7 @@ impl TableTab {
                     this.clear_changes(cx);
                 }
                 match result {
-                    Ok((columns, result)) => this.show(columns, result, limit, cx),
+                    Ok(page) => this.show(page, limit, window, cx),
                     Err(error) => this.error = Some(error.to_string().into()),
                 }
                 cx.notify();
@@ -202,13 +275,17 @@ impl TableTab {
         }));
     }
 
-    fn show(
-        &mut self,
-        columns: Vec<ColumnInfo>,
-        mut result: ResultSet,
-        limit: usize,
-        cx: &mut Context<Self>,
-    ) {
+    fn show(&mut self, page: Page, limit: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Page {
+            columns,
+            foreign_keys,
+            mut result,
+        } = page;
+        let links: Vec<_> = foreign_keys
+            .iter()
+            .flat_map(|k| k.columns.clone())
+            .collect();
+        self.foreign_keys = Some(foreign_keys);
         let has_more = result.rows.len() > limit;
         if has_more {
             result.rows.pop();
@@ -224,12 +301,18 @@ impl TableTab {
         self.editor_events = None;
         self.grid.update(cx, |grid, cx| {
             let delegate = grid.delegate_mut();
+            delegate.links = columns
+                .iter()
+                .map(|column| links.contains(&column.name))
+                .collect();
             delegate.info = columns;
             delegate.editable = editable;
             delegate.has_more = has_more;
             delegate.set_data(&result.columns, result.rows, sort.as_ref());
             grid.refresh(cx);
         });
+        drop(catalog);
+        self.update_panel(window, cx);
     }
 
     /// Adds the next rows when the user scrolls to the end.
@@ -237,13 +320,18 @@ impl TableTab {
         if self.more.is_some() || !self.is_idle() {
             return;
         }
-        let work = self.fetch(self.grid.read(cx).delegate().rows.len(), PAGE);
+        let grid = self.grid.read(cx).delegate();
+        let can_continue = self
+            .query
+            .can_continue(self.session.browse.dialect(), &grid.info);
+        let last = grid.rows.last().filter(|_| can_continue).cloned();
+        let work = self.fetch(grid.rows.len(), last, PAGE);
         self.more = Some(cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             _ = this.update(cx, |this, cx| {
                 this.more = None;
                 match result {
-                    Ok((columns, result)) => this.append(&columns, result, cx),
+                    Ok(page) => this.append(&page.columns, page.result, cx),
                     Err(error) => {
                         this.error = Some(error.to_string().into());
                         // Without this, the grid asks again immediately.
@@ -299,13 +387,20 @@ impl TableTab {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        if self.saving {
+            return window.push_notification(SAVING, cx);
+        }
         self.finish_edit(true, window, cx);
-        let count = self.change_count(cx);
-        if count == 0 {
+        let changes = self.change_count(cx);
+        if changes == 0 {
             return then(self, window, cx);
         }
         let this = cx.entity();
-        dialogs::confirm_discard(count, window, cx, move |window, cx| {
+        let unsaved = Unsaved {
+            changes,
+            ..Default::default()
+        };
+        dialogs::confirm_discard(unsaved, window, cx, move |window, cx| {
             this.update(cx, |this, cx| {
                 this.clear_changes(cx);
                 then(this, window, cx);
@@ -318,18 +413,22 @@ impl TableTab {
             GridEvent::Sort(sort) => self.sort(sort, window, cx),
             GridEvent::Edit(row, column) => self.edit(row, column, window, cx),
             GridEvent::Set(row, column, value) => self.set(row, column, value, cx),
-            GridEvent::ToggleDelete(row) => self.toggle_delete(row, cx),
+            GridEvent::ToggleDelete(rows) => self.toggle_delete(&rows, cx),
+            GridEvent::SelectTo(row) => self.select_to(row, cx),
+            GridEvent::Copy(format) => self.copy_as(format, window, cx),
+            GridEvent::ShowValue => self.edit_in_panel(window, cx),
+            GridEvent::FollowKey => self.follow_key(&FollowKey, window, cx),
             GridEvent::LoadMore => self.load_more(window, cx),
             GridEvent::FilterBy(column, value) => {
                 let Some(name) = self.column_name(column, cx) else {
                     return;
                 };
-                let (op, value) = match value {
-                    Some(value) => (FilterOp::Equal, value),
-                    None => (FilterOp::IsNull, String::new()),
+                let op = match value {
+                    Value::Null => FilterOp::IsNull,
+                    _ => FilterOp::Equal,
                 };
                 self.guard(window, cx, move |this, window, cx| {
-                    this.add_filter(Some(name), op, value, window, cx);
+                    this.add_filter(Some(name), op, Some(value), window, cx);
                     this.apply_filters(window, cx);
                 });
             }
@@ -337,7 +436,7 @@ impl TableTab {
     }
 
     fn sort(&mut self, sort: Option<Sort>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.change_count(cx) > 0 {
+        if self.change_count(cx) > 0 || self.saving {
             // The header already shows the new order. The old columns restore it if the user
             // keeps the changes.
             self.grid.update(cx, |grid, cx| grid.refresh(cx));
@@ -363,6 +462,13 @@ impl TableTab {
             return;
         }
         let text = delegate.text(row, column).unwrap_or_default();
+        // One line cannot show these values, and it would remove their line breaks.
+        if text.contains(char::is_control) || text.chars().nth(MAX_INLINE).is_some() {
+            self.grid
+                .update(cx, |grid, cx| grid.set_selected_cell(row, column, cx));
+            // The selection first updates the panel. Then the panel can take the cursor.
+            return cx.defer_in(window, |this, window, cx| this.edit_in_panel(window, cx));
+        }
         let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
         input.update(cx, |input, cx| {
             input.focus(window, cx);
@@ -383,6 +489,9 @@ impl TableTab {
     }
 
     fn finish_edit(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if keep {
+            self.keep_panel(window, cx);
+        }
         self.editor_events = None;
         self.grid.update(cx, |grid, cx| {
             let delegate = grid.delegate_mut();
@@ -421,10 +530,10 @@ impl TableTab {
         self.change_grid(cx, |grid| grid.changes.set(row, column, value, &grid.rows));
     }
 
-    fn toggle_delete(&mut self, row: usize, cx: &mut Context<Self>) {
+    fn toggle_delete(&mut self, rows: &[usize], cx: &mut Context<Self>) {
         self.change_grid(cx, |grid| {
             if grid.editable {
-                grid.changes.toggle_delete(row, grid.rows.len());
+                grid.changes.toggle_delete(rows, grid.rows.len());
             }
         });
     }
@@ -438,7 +547,7 @@ impl TableTab {
         let row = self.grid.read(cx).delegate().row_total() - 1;
         // The primary key usually has a default value, so start at the first other column.
         let info = &self.grid.read(cx).delegate().info;
-        let column = info.iter().position(|column| !column.primary_key);
+        let column = info.iter().position(|column| !column.is_key());
         let column = column.unwrap_or(0);
         self.grid.update(cx, |grid, cx| {
             grid.scroll_to_row(row, cx);
@@ -466,34 +575,100 @@ impl TableTab {
     }
 
     fn delete_selected(&mut self, _: &DeleteRow, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some((row, _)) = self.selected_cell(cx) {
-            self.toggle_delete(row, cx);
+        let rows = selected_rows(self.grid.read(cx), cx);
+        self.toggle_delete(&rows, cx);
+    }
+
+    fn set_selected(&mut self, value: NewValue, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_edit(false, window, cx);
+        if let TableSelection::Cell(row, column) = self.grid.read(cx).selection()
+            && self.grid.read(cx).delegate().can_edit(row, column)
+        {
+            self.set(row, column, value, cx);
+            self.update_panel(window, cx);
         }
     }
 
-    fn copy_selected(&mut self, _: &CopyCell, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some((row, column)) = self.selected_cell(cx) {
-            let text = self.grid.read(cx).delegate().text(row, column);
-            cx.write_to_clipboard(ClipboardItem::new_string(text.unwrap_or_default()));
+    fn set_null(&mut self, _: &SetNull, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_selected(NewValue::Null, window, cx);
+    }
+
+    fn set_default(&mut self, _: &SetDefault, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_selected(NewValue::Default, window, cx);
+    }
+
+    fn copy_as(&mut self, format: CopyFormat, window: &mut Window, cx: &mut Context<Self>) {
+        let table = (self.session.config.dialect, &self.object.table);
+        if let Err(error) = copy_rows(&self.grid, format, Some(table), cx) {
+            window.push_notification(error.to_string(), cx);
+        }
+    }
+
+    /// Selects the rows from the anchor to `row`.
+    fn select_to(&mut self, row: usize, cx: &mut Context<Self>) {
+        let anchor = self.anchor;
+        self.grid
+            .update(cx, |grid, cx| select_range(grid, anchor, row, cx));
+    }
+
+    fn move_range(&mut self, down: bool, cx: &mut Context<Self>) {
+        if let Some(row) = next_range_end(self.grid.read(cx), down) {
+            self.select_to(row, cx);
+        }
+    }
+
+    /// The row in another table that the selected cell names.
+    fn referenced_row(&self, cx: &App) -> Option<OpenRow> {
+        let TableSelection::Cell(row, column) = self.grid.read(cx).selection() else {
+            return None;
+        };
+        let grid = self.grid.read(cx).delegate();
+        let name = &grid.info.get(column)?.name;
+        let keys = self.foreign_keys.as_ref()?.iter();
+        // A key with one column is more probable than a key that shares the column.
+        let key = keys
+            .filter(|key| key.columns.contains(name))
+            .min_by_key(|key| key.columns.len())?;
+        let values = key.columns.iter().zip(&key.references).map(|(own, other)| {
+            let index = grid.info.iter().position(|info| &info.name == own)?;
+            let value = grid.current_value(row, index)?;
+            (value != Value::Null).then(|| (other.clone(), value))
+        });
+        Some(OpenRow {
+            table: key.table.clone(),
+            values: values.collect::<Option<_>>()?,
+        })
+    }
+
+    fn follow_key(&mut self, _: &FollowKey, window: &mut Window, cx: &mut Context<Self>) {
+        match self.referenced_row(cx) {
+            Some(row) => cx.emit(row),
+            None => window.push_notification("This cell does not name a row of another table.", cx),
         }
     }
 
     fn cancel_edit(&mut self, _: &CancelEdit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.grid.read(cx).delegate().editor.is_none() {
+            return self.revert_panel(window, cx);
+        }
         self.finish_edit(false, window, cx);
     }
 
-    fn undo(&mut self, _: &UndoChange, _: &mut Window, cx: &mut Context<Self>) {
+    fn undo(&mut self, _: &UndoChange, window: &mut Window, cx: &mut Context<Self>) {
         self.change_grid(cx, |grid| _ = grid.changes.undo());
+        self.update_panel(window, cx);
     }
 
-    fn redo(&mut self, _: &RedoChange, _: &mut Window, cx: &mut Context<Self>) {
+    fn redo(&mut self, _: &RedoChange, window: &mut Window, cx: &mut Context<Self>) {
         self.change_grid(cx, |grid| _ = grid.changes.redo());
+        self.update_panel(window, cx);
     }
 
     fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_edit(false, window, cx);
-        // Undo restores the changes, so this command needs no confirmation.
-        self.change_grid(cx, |grid| while grid.changes.undo() {});
+        // One undo restores all the changes, so this command needs no confirmation.
+        self.change_grid(cx, |grid| grid.changes.discard());
+        self.update_panel(window, cx);
         self.focus(window, cx);
     }
 
@@ -513,22 +688,17 @@ impl TableTab {
             Ok(statements) => statements,
             Err(error) => return window.push_notification(error.to_string(), cx),
         };
-        if self.session.config.safe_mode == SafeMode::Off {
-            return self.commit(statements, window, cx);
-        }
         let this = cx.entity();
-        let sql = format!("{};", statements.join(";\n"));
-        dialogs::confirm_sql(
-            format!("Save {} to {}?", dialogs::changes(count), table.name),
-            None,
-            sql,
-            "Save",
-            window,
-            cx,
-            move |window, cx| {
-                this.update(cx, |this, cx| this.commit(statements, window, cx));
-            },
-        );
+        let review = Review {
+            title: format!("Save {} to {}?", dialogs::changes(count), table.name),
+            connection: self.session.config.clone(),
+            warning: None,
+            statements: format!("{};", statements.join(";\n")),
+            button: "Save",
+        };
+        dialogs::confirm_sql(review, window, cx, move |window, cx| {
+            this.update(cx, |this, cx| this.commit(statements, window, cx));
+        });
     }
 
     fn commit(&mut self, statements: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -542,13 +712,18 @@ impl TableTab {
                 match result {
                     // `saving` stays on until the new rows are in the grid.
                     Ok(()) => {
-                        this.total = None;
+                        this.forget_count();
                         this.reload(window, cx);
                     }
                     // The changes stay in the grid, so the user can correct them.
                     Err(error) => {
                         this.saving = false;
-                        this.error = Some(format!("Nothing was saved. {error}").into());
+                        this.error = Some(match error {
+                            Error::UnknownCommit | Error::PartialCommit(_) => {
+                                error.to_string().into()
+                            }
+                            error => format!("Nothing was saved. {error}").into(),
+                        });
                     }
                 }
                 cx.notify();
@@ -557,94 +732,33 @@ impl TableTab {
         .detach();
     }
 
-    // Filters and pages
-
-    fn add_filter(
-        &mut self,
-        column: Option<String>,
-        op: FilterOp,
-        value: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let value = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Value")
-                .default_value(value)
-        });
-        let events = cx.subscribe_in(&value, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.guard(window, cx, Self::apply_filters);
-            }
-        });
-        self.show_filters = true;
-        self.filters.push(FilterRow {
-            column,
-            op,
-            value,
-            _events: events,
-        });
-        cx.notify();
-    }
-
-    fn toggle_filters(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_filters = !self.show_filters;
-        if !self.show_filters {
-            self.focus(window, cx);
-            return cx.notify();
-        }
-        if self.filters.is_empty() {
-            // Most searches are for a text, so start at the first column that is not the key.
-            let info = &self.grid.read(cx).delegate().info;
-            let column = info.iter().find(|column| !column.primary_key);
-            let column = column.or(info.first()).map(|column| column.name.clone());
-            self.add_filter(column, FilterOp::Contains, String::new(), window, cx);
-        }
-        if let Some(filter) = self.filters.last() {
-            filter.value.update(cx, |input, cx| input.focus(window, cx));
-        }
-        cx.notify();
-    }
-
-    fn apply_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let filters = self.filters.iter().filter_map(|row| {
-            let value = row.value.read(cx).value().to_string();
-            match &row.column {
-                // An empty row has no effect, so the user does not have to remove it.
-                _ if value.is_empty() && row.op.needs_value() => None,
-                Some(column) => Some(Filter::Column {
-                    column: column.clone(),
-                    op: row.op,
-                    value,
-                }),
-                None => Some(Filter::Raw(value)),
-            }
-        });
-        self.query.filters = filters.collect();
-        self.total = None;
-        self.scroll_to_top(cx);
-        self.reload(window, cx);
-    }
-
-    fn remove_filter(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.guard(window, cx, move |this, window, cx| {
-            if index < this.filters.len() {
-                this.filters.remove(index);
-            }
-            this.show_filters = !this.filters.is_empty();
-            this.apply_filters(window, cx);
-        });
-    }
+    // Pages
 
     fn refresh(&mut self, _: &Refresh, window: &mut Window, cx: &mut Context<Self>) {
         self.guard(window, cx, |this, window, cx| {
-            this.total = None;
+            this.forget_count();
             this.reload(window, cx);
         });
     }
 
+    /// The number is not correct after a change of the rows. An old count must not write it later.
+    fn forget_count(&mut self) {
+        self.total = None;
+        self.counting = false;
+        if let Some((session, _)) = self.count.take() {
+            drop(runtime::run(async move { session.cancel().await }));
+        }
+    }
+
+    /// Stops the server, so a slow filter does not block the next one.
+    fn stop_load(&self) {
+        let session = self.session.browse.clone();
+        drop(runtime::run(async move { session.cancel().await }));
+    }
+
     fn count_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let driver = self.session.browse.clone();
+        let driver = self.session.separate();
+        let session = driver.clone();
         let sql = match self.query.count(driver.dialect()) {
             Ok(sql) => sql,
             Err(error) => return window.push_notification(error.to_string(), cx),
@@ -652,7 +766,7 @@ impl TableTab {
         self.counting = true;
         cx.notify();
         let work = runtime::run(async move { driver.query(&sql, 1).await });
-        self.count = Some(cx.spawn_in(window, async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             _ = this.update_in(cx, |this, window, cx| {
                 this.counting = false;
@@ -665,122 +779,11 @@ impl TableTab {
                 }
                 cx.notify();
             });
-        }));
+        });
+        self.count = Some((session, task));
     }
 
     // Views
-
-    fn render_filter(&self, index: usize, row: &FilterRow, cx: &Context<Self>) -> Div {
-        let this = cx.entity();
-        let columns: Vec<String> = {
-            let info = &self.grid.read(cx).delegate().info;
-            info.iter().map(|column| column.name.clone()).collect()
-        };
-        let current = row.column.clone();
-        let label = current.clone().unwrap_or("SQL condition".into());
-        let column = Button::new(("filter-column", index))
-            .outline()
-            .small()
-            .label(label)
-            .dropdown_caret(true)
-            .dropdown_menu({
-                let this = this.clone();
-                move |menu, _, _| {
-                    let choices = columns.iter().cloned().map(Some).chain([None]);
-                    choices.fold(menu.scrollable(true).max_h(px(360.)), |menu, choice| {
-                        let this = this.clone();
-                        let label = choice.clone().unwrap_or("SQL condition".into());
-                        let item = PopupMenuItem::new(label)
-                            .checked(choice == current)
-                            .on_click(move |_, _, cx| {
-                                this.update(cx, |this, cx| {
-                                    this.filters[index].column = choice.clone();
-                                    if choice.is_none() {
-                                        this.filters[index].op = FilterOp::Equal;
-                                    }
-                                    cx.notify();
-                                });
-                            });
-                        menu.item(item)
-                    })
-                }
-            });
-        let current = row.op;
-        let op = Button::new(("filter-op", index))
-            .outline()
-            .small()
-            .label(current.label())
-            .dropdown_caret(true)
-            .dropdown_menu(move |menu, _, _| {
-                FilterOp::ALL.iter().fold(menu, |menu, &op| {
-                    let this = this.clone();
-                    let item = PopupMenuItem::new(op.label())
-                        .checked(op == current)
-                        .on_click(move |_, _, cx| {
-                            this.update(cx, |this, cx| {
-                                this.filters[index].op = op;
-                                cx.notify();
-                            });
-                        });
-                    menu.item(item)
-                })
-            });
-        let remove = Button::new(("filter-remove", index))
-            .ghost()
-            .small()
-            .icon(IconName::X)
-            .accessibility_label("Remove filter")
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.remove_filter(index, window, cx);
-            }));
-        h_flex()
-            .gap_2()
-            .child(column)
-            .when(row.column.is_some(), |this| this.child(op))
-            .child(
-                div()
-                    .flex_1()
-                    .when(row.op.needs_value() || row.column.is_none(), |this| {
-                        this.child(Input::new(&row.value).small())
-                    }),
-            )
-            .child(remove)
-    }
-
-    fn render_filters(&self, cx: &Context<Self>) -> Div {
-        let rows: Vec<_> = self
-            .filters
-            .iter()
-            .enumerate()
-            .map(|(index, row)| self.render_filter(index, row, cx))
-            .collect();
-        let add = Button::new("filter-add")
-            .ghost()
-            .small()
-            .icon(IconName::Plus)
-            .label("Add filter")
-            .on_click(cx.listener(|this, _, window, cx| {
-                let column = this.filters.last().and_then(|row| row.column.clone());
-                this.add_filter(column, FilterOp::Contains, String::new(), window, cx);
-                if let Some(filter) = this.filters.last() {
-                    filter.value.update(cx, |input, cx| input.focus(window, cx));
-                }
-            }));
-        let apply = Button::new("filter-apply")
-            .outline()
-            .small()
-            .label("Apply")
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.guard(window, cx, Self::apply_filters);
-            }));
-        v_flex()
-            .gap_2()
-            .p_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .children(rows)
-            .child(h_flex().justify_between().child(add).child(apply))
-    }
 
     /// These buttons are visible only if there is something to save.
     fn render_changes(&self, count: usize, cx: &Context<Self>) -> Div {
@@ -865,6 +868,23 @@ impl TableTab {
         }
     }
 
+    /// The text of a grid without rows.
+    fn update_status(&self, cx: &mut Context<Self>) {
+        let status = if self.loading {
+            "Loading…"
+        } else if self.error.is_some() {
+            "Tablero could not read this table."
+        } else if !self.query.filters.is_empty() {
+            "No rows match the filter."
+        } else {
+            "This table is empty."
+        };
+        if self.grid.read(cx).delegate().status != status {
+            self.grid
+                .update(cx, |grid, _| grid.delegate_mut().status = status);
+        }
+    }
+
     fn render_bar(&self, changes: usize, cx: &Context<Self>) -> Stateful<Div> {
         let grid = self.grid.read(cx).delegate();
         let read_only = self.read_only_reason(&grid.info);
@@ -920,6 +940,51 @@ impl TableTab {
 impl Render for TableTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.change_count(cx);
+        self.update_status(cx);
+        let grid = div()
+            .key_context("Grid")
+            .size_full()
+            .on_action(cx.listener(Self::edit_selected))
+            .on_action(cx.listener(Self::delete_selected))
+            .on_action(cx.listener(Self::follow_key))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
+            // The Edit menu of macOS sends the actions of a text field.
+            .on_action(cx.listener(|this, _: &input::Undo, window, cx| {
+                this.undo(&UndoChange, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &input::Redo, window, cx| {
+                this.redo(&RedoChange, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &input::Copy, window, cx| {
+                this.copy_as(CopyFormat::Text, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyCell, window, cx| {
+                this.copy_as(CopyFormat::Text, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RangeUp, _, cx| this.move_range(false, cx)))
+            .on_action(cx.listener(|this, _: &RangeDown, _, cx| this.move_range(true, cx)))
+            .child(
+                DataTable::new(&self.grid)
+                    .xsmall()
+                    .bordered(false)
+                    // The selected cell already shows the focus.
+                    .focus_ring(false)
+                    .accessibility_label(self.object.table.name.clone()),
+            );
+        let content = if self.show_panel {
+            h_resizable("table-split")
+                .child(resizable_panel().child(grid))
+                .child(
+                    resizable_panel()
+                        .size(px(320.))
+                        .size_range(px(220.)..px(900.))
+                        .child(self.render_panel(cx)),
+                )
+                .into_any_element()
+        } else {
+            grid.into_any_element()
+        };
         v_flex()
             .key_context("TableTab")
             .size_full()
@@ -928,29 +993,23 @@ impl Render for TableTab {
             .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(Self::toggle_filters))
             .on_action(cx.listener(Self::cancel_edit))
+            .on_action(cx.listener(Self::toggle_panel))
+            .on_action(cx.listener(Self::set_null))
+            .on_action(cx.listener(Self::set_default))
+            .on_action(cx.listener(|this, _: &CopyCsv, window, cx| {
+                this.copy_as(CopyFormat::Csv, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyJson, window, cx| {
+                this.copy_as(CopyFormat::Json, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyInserts, window, cx| {
+                this.copy_as(CopyFormat::Inserts, window, cx);
+            }))
             .child(self.render_bar(count, cx))
             .children(self.error.clone().map(|error| self.render_error(error, cx)))
             .when(self.show_filters, |this| {
                 this.child(self.render_filters(cx))
             })
-            .child(
-                div()
-                    .key_context("Grid")
-                    .flex_1()
-                    .min_h_0()
-                    .on_action(cx.listener(Self::edit_selected))
-                    .on_action(cx.listener(Self::delete_selected))
-                    .on_action(cx.listener(Self::copy_selected))
-                    .on_action(cx.listener(Self::undo))
-                    .on_action(cx.listener(Self::redo))
-                    .child(
-                        DataTable::new(&self.grid)
-                            .xsmall()
-                            .bordered(false)
-                            // The selected cell already shows the focus.
-                            .focus_ring(false)
-                            .accessibility_label(self.object.table.name.clone()),
-                    ),
-            )
+            .child(div().flex_1().min_h_0().child(content))
     }
 }

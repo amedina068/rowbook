@@ -1,4 +1,6 @@
 use gpui_kit::component::{Theme, ThemeMode};
+use tablero_core::ConnectionColor;
+
 use gpui_kit::{App, Hsla, Window, hsla, px};
 
 /// Obeys the light or dark setting of the system.
@@ -15,6 +17,23 @@ pub fn toggle(cx: &mut App) {
     };
     Theme::change(mode, None, cx);
     paint(cx);
+}
+
+/// The color of a mark. It is readable on the light and on the dark background.
+pub fn mark(color: ConnectionColor, cx: &App) -> Hsla {
+    let hue = match color {
+        ConnectionColor::Red => 0.0,
+        ConnectionColor::Orange => 0.08,
+        ConnectionColor::Green => 0.38,
+        ConnectionColor::Blue => 0.59,
+        ConnectionColor::Purple => 0.77,
+    };
+    let lightness = if Theme::global(cx).is_dark() {
+        0.62
+    } else {
+        0.46
+    };
+    hsla(hue, 0.72, lightness, 1.)
 }
 
 /// One accent on a neutral palette. The accent marks only the main action and the selection.

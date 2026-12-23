@@ -23,14 +23,20 @@ use gpui_kit::{
 use tablero_core::ConnectionStore;
 
 fn main() {
+    // macOS can start an app with its own arguments, so ignore an unknown one.
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        if let Err(error) = tablero_core::mcp::run() {
+            eprintln!("tablero mcp: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
             actions::init(cx);
             theme::apply(None, cx);
-            cx.on_action(|_: &actions::Quit, cx| cx.quit());
-            cx.on_action(|_: &actions::ToggleTheme, cx| theme::toggle(cx));
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();

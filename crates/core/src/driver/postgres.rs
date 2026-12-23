@@ -1,4 +1,7 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, pin_mut};
@@ -6,10 +9,10 @@ use tokio::sync::Mutex;
 use tokio_postgres::{CancelToken, Client, SimpleQueryMessage, config::SslMode};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use super::{Driver, Endpoint, check_affected};
+use super::{Driver, Endpoint, NO_STOP, check_affected, group_foreign_keys};
 use crate::{
-    ColumnInfo, ConnectionConfig, DbObject, Dialect, ObjectKind, Result, ResultSet, SafeMode,
-    TableRef, TlsMode, Value, tls,
+    ColumnInfo, ConnectionConfig, DbObject, Dialect, Error, ForeignKey, ObjectKind, Result,
+    ResultSet, SafeMode, TableRef, TlsMode, Value, tls,
 };
 
 pub struct Postgres {
@@ -17,6 +20,7 @@ pub struct Postgres {
     client: Mutex<Client>,
     cancel: CancelToken,
     connector: MakeRustlsConnect,
+    read_only: bool,
     _endpoint: Endpoint,
 }
 
@@ -30,6 +34,10 @@ impl Postgres {
         options
             .host(&config.host)
             .application_name("Tablero")
+            // Without these, a lost network shows only after two hours.
+            .keepalives_idle(Duration::from_secs(30))
+            .keepalives_interval(Duration::from_secs(10))
+            .keepalives_retries(3)
             .ssl_mode(match config.tls {
                 TlsMode::Disabled => SslMode::Disable,
                 TlsMode::Preferred => SslMode::Prefer,
@@ -61,35 +69,53 @@ impl Postgres {
         client
             .batch_execute("SET standard_conforming_strings = on")
             .await?;
-        if config.safe_mode == SafeMode::ReadOnly {
-            client
-                .batch_execute("SET default_transaction_read_only = on")
-                .await?;
-        }
         Ok(Self {
             cancel: client.cancel_token(),
             client: Mutex::new(client),
             connector,
+            read_only: config.safe_mode == SafeMode::ReadOnly,
             _endpoint: endpoint,
         })
     }
 }
 
 /// The simple query protocol returns all values as text, so all data types work.
-async fn run(client: &Client, sql: &str, max_rows: usize) -> Result<ResultSet> {
+///
+/// `stop` runs one time at the row limit. Then an error of the server only ends the rows.
+async fn run(
+    client: &Client,
+    sql: &str,
+    max_rows: usize,
+    stop: Option<impl AsyncFnOnce()>,
+) -> Result<ResultSet> {
+    let mut stop = stop;
+    let can_stop = stop.is_some();
+    let mut stopped = false;
     let stream = client.simple_query_raw(sql).await?;
     pin_mut!(stream);
     let mut result = ResultSet::default();
     let mut has_rows = false;
     while let Some(message) = stream.next().await {
-        match message? {
+        let message = match message {
+            Err(error) if result.truncated && can_stop && error.as_db_error().is_some() => {
+                stopped = true;
+                break;
+            }
+            message => message?,
+        };
+        match message {
             SimpleQueryMessage::RowDescription(columns) => {
                 has_rows = true;
                 result.columns = columns.iter().map(|column| column.name().into()).collect();
             }
             // Read all rows. If the client stops early, the server can undo a statement such as
             // `INSERT ... RETURNING`.
-            SimpleQueryMessage::Row(_) if result.rows.len() >= max_rows => result.truncated = true,
+            SimpleQueryMessage::Row(_) if result.rows.len() >= max_rows => {
+                result.truncated = true;
+                if let Some(stop) = stop.take() {
+                    stop().await;
+                }
+            }
             SimpleQueryMessage::Row(row) => {
                 let values = (0..row.len()).map(|index| {
                     row.get(index)
@@ -103,7 +129,40 @@ async fn run(client: &Client, sql: &str, max_rows: usize) -> Result<ResultSet> {
             _ => {}
         }
     }
+    if result.truncated && can_stop && !stopped {
+        // The rows ended before the stop arrived. This statement receives the stop, so the next
+        // statement of the user does not.
+        let _ = client
+            .simple_query("SELECT pg_catalog.pg_sleep(0.05)")
+            .await;
+    }
     Ok(result)
+}
+
+/// The simple protocol runs all statements of a text. The other protocol refuses more than one, so
+/// use it to examine the text. As a result, a fault in `sql::split` cannot hide a statement.
+async fn check_single(client: &Client, sql: &str) -> Result<()> {
+    match client.prepare(sql).await {
+        Ok(_) => Ok(()),
+        // A pool between the app and the server can mix the names of prepared statements. The
+        // server read the text before it returned one of these codes.
+        Err(error)
+            if error
+                .code()
+                .is_some_and(|c| matches!(c.code(), "26000" | "42P05")) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+impl Postgres {
+    /// Runs a query of Tablero.
+    async fn metadata(&self, sql: &str) -> Result<ResultSet> {
+        let client = self.client.lock().await;
+        run(&client, sql, usize::MAX, NO_STOP).await
+    }
 }
 
 fn text(value: &Value) -> String {
@@ -112,12 +171,8 @@ fn text(value: &Value) -> String {
 
 #[async_trait]
 impl Driver for Postgres {
-    fn dialect(&self) -> Dialect {
-        Dialect::Postgres
-    }
-
     async fn version(&self) -> Result<String> {
-        let result = self.query("SHOW server_version", 1).await?;
+        let result = self.metadata("SHOW server_version").await?;
         Ok(format!("PostgreSQL {}", text(&result.rows[0][0])))
     }
 
@@ -125,10 +180,13 @@ impl Driver for Postgres {
         let sql = "SELECT n.nspname, c.relname, c.relkind IN ('v', 'm')
             FROM pg_catalog.pg_class c
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm')
+            WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm') AND NOT c.relispartition
               AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
+              AND pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+              AND (pg_catalog.has_table_privilege(c.oid, 'SELECT')
+                OR pg_catalog.has_any_column_privilege(c.oid, 'SELECT'))
             ORDER BY n.nspname <> 'public', n.nspname, c.relname";
-        let result = self.query(sql, usize::MAX).await?;
+        let result = self.metadata(sql).await?;
         let object = |row: &Vec<Value>| DbObject {
             table: TableRef::new(Some(&text(&row[0])), &text(&row[1])),
             kind: match text(&row[2]).as_str() {
@@ -144,7 +202,7 @@ impl Driver for Postgres {
         let sql = format!(
             "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull,
                 pg_catalog.pg_get_expr(d.adbin, d.adrelid),
-                COALESCE(a.attnum = ANY(i.indkey), false)
+                array_position((i.indkey::int2[])[0:i.indnkeyatts - 1], a.attnum)
             FROM pg_catalog.pg_attribute a
             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -155,37 +213,84 @@ impl Driver for Postgres {
             Dialect::Postgres.quote_text(schema)?,
             Dialect::Postgres.quote_text(&table.name)?,
         );
-        let result = self.query(&sql, usize::MAX).await?;
+        let result = self.metadata(&sql).await?;
         let column = |row: &Vec<Value>| ColumnInfo {
             name: text(&row[0]),
             data_type: text(&row[1]),
             nullable: text(&row[2]) == "f",
             default: row[3].display(),
-            primary_key: text(&row[4]) == "t",
+            primary_key: text(&row[4]).parse().ok(),
         };
         Ok(result.rows.iter().map(column).collect())
     }
 
-    async fn query(&self, sql: &str, max_rows: usize) -> Result<ResultSet> {
-        run(&*self.client.lock().await, sql, max_rows).await
+    async fn foreign_keys(&self, table: &TableRef) -> Result<Vec<ForeignKey>> {
+        // Each partition has its own copy of the key. The last condition removes the copies.
+        let sql = format!(
+            "SELECT c.conname, a.attname, fn.nspname, f.relname, fa.attname
+            FROM pg_catalog.pg_constraint c
+            JOIN pg_catalog.pg_class r ON r.oid = c.conrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace
+            JOIN pg_catalog.pg_class f ON f.oid = c.confrelid
+            JOIN pg_catalog.pg_namespace fn ON fn.oid = f.relnamespace
+            CROSS JOIN LATERAL unnest(c.conkey, c.confkey) WITH ORDINALITY AS k(col, fcol, ord)
+            JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.col
+            JOIN pg_catalog.pg_attribute fa ON fa.attrelid = c.confrelid AND fa.attnum = k.fcol
+            WHERE c.contype = 'f' AND n.nspname = {} AND r.relname = {}
+              AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint p
+                WHERE p.oid = c.conparentid AND p.conrelid = c.conrelid)
+            ORDER BY c.conname, k.ord",
+            Dialect::Postgres.quote_text(table.schema.as_deref().unwrap_or("public"))?,
+            Dialect::Postgres.quote_text(&table.name)?,
+        );
+        let rows = self.metadata(&sql).await?.rows;
+        Ok(group_foreign_keys(rows.iter().map(|row| {
+            let part = |index: usize| text(&row[index]);
+            (part(0), part(1), Some(part(2)), part(3), part(4))
+        })))
+    }
+
+    async fn query(&self, sql: &str, max_rows: usize, stop_early: bool) -> Result<ResultSet> {
+        let client = self.client.lock().await;
+        if self.read_only {
+            // The user cannot change the mode of a transaction that already runs.
+            client.batch_execute("BEGIN TRANSACTION READ ONLY").await?;
+        }
+        let result = async {
+            check_single(&client, sql).await?;
+            let stop = async || _ = self.cancel().await;
+            run(&client, sql, max_rows, stop_early.then_some(stop)).await
+        }
+        .await;
+        if self.read_only {
+            client.batch_execute("ROLLBACK").await?;
+        }
+        result
     }
 
     async fn commit(&self, statements: &[String]) -> Result<()> {
         let client = self.client.lock().await;
-        client.batch_execute("BEGIN").await?;
+        // If another session has a lock on a row, an error is better than an app that waits.
+        client
+            .batch_execute("BEGIN; SET LOCAL lock_timeout = '5s'")
+            .await?;
         let result = async {
             for statement in statements {
-                let result = run(&client, statement, 0).await?;
+                let result = run(&client, statement, 0, NO_STOP).await?;
                 check_affected(result.affected.unwrap_or(0), statement)?;
             }
-            Ok(client.batch_execute("COMMIT").await?)
+            Ok(())
         }
         .await;
         if result.is_err() {
             // If the connection is lost, the server does the rollback.
             let _ = client.batch_execute("ROLLBACK").await;
+            return result;
         }
-        result
+        match client.batch_execute("COMMIT").await.map_err(Error::from) {
+            Err(Error::ConnectionLost) => Err(Error::UnknownCommit),
+            result => result,
+        }
     }
 
     async fn cancel(&self) -> Result<()> {

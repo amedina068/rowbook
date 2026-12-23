@@ -1,10 +1,11 @@
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tablero_core::ConnectionStore;
 
 use crate::{
-    actions::{CloseWindow, Quit},
-    dialogs, theme,
+    actions::{About, CloseWindow, Minimize},
+    theme,
     welcome::{Connected, Welcome},
     workspace::{Closed, Workspace},
 };
@@ -21,19 +22,38 @@ pub struct AppView {
     _appearance: Subscription,
 }
 
+/// The global command to quit uses this value, because an open dialog has the focus and is not a
+/// part of the view.
+struct MainView(WeakEntity<AppView>, AnyWindowHandle);
+
+impl Global for MainView {}
+
+pub fn quit(cx: &mut App) {
+    // The command can come from a key press in the window. Then the window is not free yet.
+    cx.defer(|cx| {
+        let Some(MainView(view, window)) = cx.try_global::<MainView>() else {
+            return cx.quit();
+        };
+        let (view, window) = (view.clone(), *window);
+        let result = window.update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| view.leave(window, cx, |_, cx| cx.quit()))
+        });
+        if !matches!(result, Ok(Ok(()))) {
+            cx.quit();
+        }
+    });
+}
+
 impl AppView {
     pub fn new(store: ConnectionStore, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (screen, events) = Self::welcome(store.clone(), window, cx);
         let this = cx.weak_entity();
+        cx.set_global(MainView(this.clone(), window.window_handle()));
         window.on_window_should_close(cx, move |window, cx| {
-            this.update(cx, |this, cx| {
-                let count = this.change_count(cx);
-                if count > 0 {
-                    dialogs::confirm_discard(count, window, cx, |window, _| window.remove_window());
-                }
-                count == 0
-            })
-            .unwrap_or(true)
+            _ = this.update(cx, |this, cx| {
+                this.leave(window, cx, |window, _| window.remove_window());
+            });
+            false
         });
         Self {
             store,
@@ -45,27 +65,26 @@ impl AppView {
         }
     }
 
-    fn change_count(&self, cx: &App) -> usize {
+    /// Runs `then`, but asks first if the user loses work.
+    fn leave(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Window, &mut App) + 'static,
+    ) {
         match &self.screen {
-            Screen::Workspace(workspace) => workspace.read(cx).change_count(cx),
-            Screen::Welcome(_) => 0,
-        }
-    }
-
-    fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
-        match self.change_count(cx) {
-            0 => cx.quit(),
-            count => dialogs::confirm_discard(count, window, cx, |_, cx| cx.quit()),
+            Screen::Welcome(_) => then(window, cx),
+            Screen::Workspace(workspace) => {
+                // The question about the changes replaces the question that is open.
+                window.close_all_dialogs(cx);
+                let workspace = workspace.clone();
+                workspace.update(cx, |workspace, cx| workspace.leave(window, cx, then));
+            }
         }
     }
 
     fn close(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
-        match self.change_count(cx) {
-            0 => window.remove_window(),
-            count => {
-                dialogs::confirm_discard(count, window, cx, |window, _| window.remove_window())
-            }
-        }
+        self.leave(window, cx, |window, _| window.remove_window());
     }
 
     fn welcome(
@@ -108,8 +127,17 @@ impl Render for AppView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
-            .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::close))
+            .on_action(|_: &Minimize, window, _| window.minimize_window())
+            .on_action(|_: &About, window, cx| {
+                window.open_alert_dialog(cx, |alert, _, _| {
+                    alert.title("Tablero").description(concat!(
+                        "Version ",
+                        env!("CARGO_PKG_VERSION"),
+                        ". A simple database client. Open source, Apache-2.0."
+                    ))
+                });
+            })
             .map(|this| match &self.screen {
                 Screen::Welcome(welcome) => this.child(welcome.clone()),
                 Screen::Workspace(workspace) => this.child(workspace.clone()),

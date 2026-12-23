@@ -7,7 +7,7 @@ use gpui_kit::{
     VisualTestContext, Window, WindowOptions,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
-use tablero_core::{ConnectionConfig, ConnectionStore, Dialect, SafeMode, connect};
+use tablero_core::{ConnectionConfig, ConnectionStore, Dialect, SafeMode, SavedQuery, connect};
 use tempfile::TempDir;
 
 use crate::{app::AppView, runtime, workspace::Workspace};
@@ -182,6 +182,13 @@ impl Harness {
         });
     }
 
+    fn focus_table(&mut self) {
+        self.workspace(|workspace, window, cx| {
+            let table = workspace.active_table().unwrap();
+            table.update(cx, |table, cx| table.focus(window, cx));
+        });
+    }
+
     /// Does the same work as a click on the header.
     fn sort_by(&mut self, column: usize) {
         self.workspace(|workspace, window, cx| {
@@ -302,9 +309,122 @@ fn a_failed_save_changes_nothing_and_keeps_the_edits(cx: &mut TestAppContext) {
     app.keys("enter");
     app.type_text("2");
     app.keys("enter secondary-s");
+    // Tablero shows the SQL of a save also on a connection that does not ask for other SQL.
+    assert!(app.has("Cancel"));
+    app.click("ok");
     app.idle();
     assert_eq!(app.names(), ["Ana", "Luis", "Eva"]);
-    assert!(app.change_count() > 0);
+    assert_eq!(app.change_count(), 2);
+    let error = app.workspace(|workspace, _, cx| {
+        let table = workspace.active_table().unwrap();
+        table.read(cx).error().unwrap().to_string()
+    });
+    assert!(error.starts_with("Nothing was saved."), "{error}");
+}
+
+#[gpui_kit::test]
+fn an_edit_keeps_line_breaks(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.query("insert into people values (4, 'Ada', 'a' || char(10) || char(9) || 'b')");
+    app.keys("secondary-enter");
+    app.idle();
+    app.open("people");
+    app.select(3, 2);
+    // One line cannot show this value, so it opens in the panel.
+    app.keys("enter");
+    assert_eq!(app.change_count(), 0);
+    app.keys("escape");
+    assert_eq!(app.change_count(), 0);
+
+    app.keys("enter secondary-end");
+    app.type_text("c");
+    assert_eq!(app.change_count(), 1);
+    app.focus_table();
+    app.select(0, 0);
+    assert_eq!(app.change_count(), 1);
+    app.keys("secondary-s");
+    app.click("ok");
+    app.idle();
+    let city = app.stored("select city from people where id = 4");
+    assert_eq!(city, [[Some("a\n\tbc".to_string())]]);
+}
+
+#[gpui_kit::test]
+fn a_range_of_rows_is_deleted_and_restored_in_one_step(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::ConfirmWrites, cx);
+    app.open("people");
+    app.select(0, 1);
+    app.focus_table();
+    app.keys("shift-down shift-down shift-up backspace");
+    assert_eq!(app.change_count(), 2);
+    app.keys("secondary-z");
+    assert_eq!(app.change_count(), 0);
+
+    app.keys("secondary-c");
+    let copied = app.cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("1\tAna\tLima\n2\tLuis\t"));
+}
+
+#[gpui_kit::test]
+fn a_foreign_key_opens_its_row(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.query(
+        "create table visits (id integer primary key, person integer references people); \
+         insert into visits values (1, 2), (2, null)",
+    );
+    app.keys("secondary-shift-enter");
+    app.idle();
+    app.keys("secondary-p");
+    app.type_text("Reload");
+    app.keys("enter");
+    app.wait("the new table", |app, cx| {
+        let objects = app.read(cx).workspace().unwrap().read(cx).objects();
+        objects.iter().any(|object| object.table.name == "visits")
+    });
+    app.open("visits");
+    app.select(0, 1);
+    app.focus_table();
+    app.keys("secondary-enter");
+    app.idle();
+    let names = app.workspace(|workspace, _, cx| {
+        let grid = workspace.active_table().unwrap().read(cx).grid();
+        let grid = grid.read(cx).delegate();
+        Vec::from_iter((0..grid.rows.len()).map(|row| grid.text(row, 1).unwrap()))
+    });
+    assert_eq!(names, ["Luis"]);
+}
+
+#[gpui_kit::test]
+fn the_last_item_opens_again_and_a_query_does_not_run(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    // `set_value` is not an edit of the user, so it does not save the query.
+    app.keys("secondary-t");
+    app.type_text("update people set name = 'x'");
+    app.keys("secondary-shift-k");
+    let store = ConnectionStore::new(app.folder.path().join("connections.json"));
+    let id = store.load().unwrap()[0].id;
+    app.click(format!("connection-{id}"));
+    app.connected();
+    app.wait("the query", |app, cx| {
+        let workspace = app.read(cx).workspace().unwrap();
+        workspace.read(cx).active_query().is_some()
+    });
+    assert!(app.summaries().is_empty());
+    assert_eq!(app.names(), ["Ana", "Luis", "Eva"]);
+}
+
+#[gpui_kit::test]
+fn one_undo_restores_the_discarded_changes(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::ConfirmWrites, cx);
+    app.open("people");
+    app.select(0, 0);
+    app.keys("backspace");
+    app.select(1, 0);
+    app.keys("backspace");
+    app.click("discard");
+    assert_eq!(app.change_count(), 0);
+    app.keys("secondary-z");
+    assert_eq!(app.change_count(), 2);
 }
 
 #[gpui_kit::test]
@@ -495,6 +615,77 @@ fn the_window_does_not_close_with_changes(cx: &mut TestAppContext) {
     assert!(app.has("Keep editing"));
     app.click("cancel");
 
+    // An open dialog has the focus, and the command to quit must still ask.
+    app.keys("secondary-p");
+    app.keys("secondary-q");
+    assert!(app.has("Keep editing"));
+    app.click("cancel");
+    assert_eq!(app.change_count(), 1);
+
     app.keys("secondary-z");
-    assert!(window.simulate_close());
+    app.keys("secondary-w");
+    assert!(app.cx.windows().is_empty());
+}
+
+#[gpui_kit::test]
+fn text_in_an_open_cell_is_a_change(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::ConfirmWrites, cx);
+    app.open("people");
+    app.select(0, 1);
+    app.keys("enter");
+    assert_eq!(app.change_count(), 0);
+    app.type_text("Zoe");
+    assert_eq!(app.change_count(), 1);
+    app.keys("secondary-q");
+    assert!(app.has("Keep editing"));
+}
+
+#[gpui_kit::test]
+fn an_open_transaction_is_visible_and_ends_with_a_click(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.query("begin; update people set name = 'x' where id = 1");
+    app.keys("secondary-shift-enter");
+    app.idle();
+    assert!(app.has("Roll back"));
+    app.keys("secondary-q");
+    assert!(app.has("Keep editing"));
+    app.click("cancel");
+    app.click("roll-back");
+    app.idle();
+    assert!(!app.has("Roll back"));
+    assert_eq!(app.names(), ["Ana", "Luis", "Eva"]);
+}
+
+#[gpui_kit::test]
+fn a_stop_also_stops_the_next_statements(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.query(
+        "with recursive n(i) as (select 1 union all select i + 1 from n) \
+         select count(*) from n; update people set name = 'x' where id = 1",
+    );
+    app.keys("secondary-shift-enter");
+    std::thread::sleep(Duration::from_millis(300));
+    app.click("cancel-query");
+    app.idle();
+    assert_eq!(app.summaries(), ["Error"]);
+    assert_eq!(app.names(), ["Ana", "Luis", "Eva"]);
+}
+
+#[gpui_kit::test]
+fn a_suggestion_of_an_agent_appears_and_does_not_run(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    let store = ConnectionStore::new(app.folder.path().join("connections.json"));
+    let id = store.load().unwrap()[0].id;
+    let query = SavedQuery {
+        sql: "-- Agent: Clean up\ndelete from people".into(),
+        ..SavedQuery::new()
+    };
+    store.queries(id).save(&query).unwrap();
+    app.workspace(|workspace, _, cx| workspace.load_new_queries(cx));
+    let titles = app.workspace(|workspace, _, _| {
+        let queries = workspace.queries().iter();
+        queries.map(|q| q.title().to_string()).collect::<Vec<_>>()
+    });
+    assert_eq!(titles, ["Agent: Clean up"]);
+    assert_eq!(app.names(), ["Ana", "Luis", "Eva"]);
 }
