@@ -12,7 +12,7 @@ use rusqlite::{Connection, InterruptHandle, OpenFlags, types::ValueRef};
 use super::{Driver, check_affected, group_foreign_keys, group_indexes};
 use crate::{
     ColumnInfo, ConnectionConfig, Databases, DbObject, Error, ForeignKey, IndexInfo, ObjectKind,
-    Result, ResultSet, SafeMode, TableRef, Value, sql,
+    Result, ResultSet, SafeMode, TableRef, Value, export::FileWriter, sql,
 };
 
 pub struct Sqlite {
@@ -221,6 +221,23 @@ impl Driver for Sqlite {
             let result = run(connection, &sql, max_rows);
             in_transaction.store(!connection.is_autocommit(), Ordering::SeqCst);
             result
+        })
+        .await
+    }
+
+    async fn export(&self, sql: &str, mut out: FileWriter) -> Result<u64> {
+        let sql = sql.to_string();
+        self.with(move |connection| {
+            let mut statement = connection.prepare(&sql)?;
+            let names = statement.column_names().map(Into::into);
+            out.columns(names.collect())?;
+            let count = statement.column_count();
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let values = (0..count).map(|index| Ok(value(row.get_ref(index)?)));
+                out.row(&values.collect::<Result<Vec<_>>>()?)?;
+            }
+            out.finish()
         })
         .await
     }

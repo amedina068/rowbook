@@ -13,6 +13,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{self, Editor, EditorState, Input, InputEvent, InputState},
+    menu::DropdownMenu as _,
     resizable::{resizable_panel, v_resizable},
     spinner::Spinner,
     tab::{Tab, TabBar},
@@ -25,6 +26,7 @@ use gpui_kit::*;
 use rowbook_core::{
     Connection, ConnectionConfig, Dialect, Error, ResultSet, SafeMode,
     config::Decision,
+    export::FileFormat,
     queries::{is_from_agent, rename, title},
     sql::{self, split, statement_at},
 };
@@ -40,6 +42,7 @@ use crate::{
     runtime,
     ui::{bar_title, content_bar},
     welcome::Session,
+    workspace::{Export, Source, StartExport},
 };
 
 /// More rows use a lot of memory, and nobody reads them.
@@ -47,6 +50,8 @@ const MAX_ROWS: usize = 10_000;
 
 enum Output {
     Rows {
+        /// The statement that gave the rows.
+        sql: String,
         grid: Entity<TableState<GridDelegate>>,
         count: usize,
         truncated: bool,
@@ -70,6 +75,8 @@ impl EventEmitter<TablesChanged> for QueryTab {}
 pub struct SqlChanged(pub String);
 
 impl EventEmitter<SqlChanged> for QueryTab {}
+
+impl EventEmitter<StartExport> for QueryTab {}
 
 pub struct QueryTab {
     session: Session,
@@ -403,13 +410,14 @@ impl QueryTab {
                 let driver = driver.clone();
                 let started = Instant::now();
                 let changes_tables = sql::changes_tables(&statement, driver.dialect());
+                let sql = statement.clone();
                 let result =
                     runtime::run(async move { driver.query(&statement, MAX_ROWS).await }).await;
                 let elapsed = started.elapsed();
                 let failed = result.is_err();
                 let updated = this.update_in(cx, |this, window, cx| {
                     let output = match result {
-                        Ok(result) => this.output(result, window, cx),
+                        Ok(result) => this.output(sql, result, window, cx),
                         Err(Error::Stopped) => Output::Stopped,
                         Err(error) => {
                             let mut text = error.to_string();
@@ -444,7 +452,13 @@ impl QueryTab {
         }));
     }
 
-    fn output(&mut self, result: ResultSet, window: &mut Window, cx: &mut Context<Self>) -> Output {
+    fn output(
+        &mut self,
+        sql: String,
+        result: ResultSet,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Output {
         if let Some(count) = result.affected {
             return Output::Changed(count);
         }
@@ -464,6 +478,7 @@ impl QueryTab {
         .chain(std::mem::take(&mut self.grid_events))
         .collect();
         Output::Rows {
+            sql,
             grid,
             count,
             truncated: result.truncated,
@@ -508,6 +523,43 @@ impl QueryTab {
         if let Err(error) = copy_rows(&grid, format, None, cx) {
             window.push_notification(error.to_string(), cx);
         }
+    }
+
+    /// Exports all the rows of the open result.
+    fn export(&mut self, format: FileFormat, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Output::Rows {
+            sql,
+            grid,
+            truncated,
+            ..
+        }) = self.results.get(self.selected).map(|result| &result.output)
+        else {
+            return window.push_notification("Run a query that returns rows first.", cx);
+        };
+        let grid = grid.read(cx).delegate();
+        let source = if !truncated {
+            Source::Rows {
+                columns: grid.names(),
+                rows: grid.rows.clone(),
+            }
+        } else if self.progress.is_some() {
+            return window.push_notification("Wait until the query is complete.", cx);
+        } else if sql::can_stop_early(sql, self.dialect()) {
+            // The same session has the temporary tables and the open transaction.
+            Source::Query(self.connection.clone(), sql.clone())
+        } else {
+            let message = "Rowbook shows only a part of these rows. An export must run the \
+                 statement again, and that can change data. Add a LIMIT, or write a SELECT that \
+                 only reads.";
+            return window.push_notification(message, cx);
+        };
+        cx.emit(StartExport::new(Export {
+            name: self.title.to_string(),
+            format,
+            numeric: grid.numeric().to_vec(),
+            source,
+            has_changes: false,
+        }));
     }
 
     fn on_grid_event(&mut self, event: &GridEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -602,7 +654,21 @@ impl QueryTab {
             .when(self.statements > 1 && self.progress.is_none(), |this| {
                 this.child(run_all)
             })
-            .child(run);
+            .child(run)
+            .when(self.grid().is_some(), |this| {
+                this.child(
+                    Button::new("query-menu")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Ellipsis)
+                        .accessibility_label("More")
+                        .tooltip("More")
+                        .dropdown_menu_with_anchor(Anchor::TopRight, |menu, _, _| {
+                            menu.menu("Export as CSV…", Box::new(ExportCsv))
+                                .menu("Export as JSON…", Box::new(ExportJson))
+                        }),
+                )
+            });
         content_bar(
             self.render_title(cx),
             h_flex().gap_2().children(other).children(status),
@@ -731,6 +797,12 @@ impl Render for QueryTab {
             }))
             .on_action(cx.listener(|this, _: &CopyJson, window, cx| {
                 this.copy(CopyFormat::Json, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExportCsv, window, cx| {
+                this.export(FileFormat::Csv, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExportJson, window, cx| {
+                this.export(FileFormat::Json, window, cx);
             }))
             .child(self.render_bar(cx))
             .child(div().flex_1().min_h_0().child(content))

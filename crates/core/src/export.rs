@@ -1,6 +1,16 @@
 //! Rows as text for other programs.
 
-use crate::{Dialect, Result, TableRef, Value};
+use std::{
+    fs::File,
+    io::{BufWriter, Write as _},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+use crate::{Dialect, Error, Result, TableRef, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -30,28 +40,12 @@ pub fn rows_to_text(
             rows.iter().map(line).collect::<Vec<_>>().join("\n")
         }
         Format::Csv => {
-            let header = columns.iter().map(|name| csv_text(name));
-            let mut lines = vec![header.collect::<Vec<_>>().join(",")];
-            lines.extend(rows.iter().map(|row| {
-                let cells = row.iter().map(|value| match value.display() {
-                    // NULL has no quotes, and an empty text has quotes.
-                    None => String::new(),
-                    Some(text) if text.is_empty() => "\"\"".into(),
-                    Some(text) => csv_text(&text),
-                });
-                cells.collect::<Vec<_>>().join(",")
-            }));
+            let mut lines = vec![csv_header(columns)];
+            lines.extend(rows.iter().map(|row| csv_line(row)));
             lines.join("\n") + "\n"
         }
         Format::Json => {
-            let objects = rows.iter().map(|row| {
-                let fields = row.iter().enumerate().map(|(index, value)| {
-                    let name = json_text(columns.get(index).map_or("", String::as_str));
-                    let is_numeric = numeric.get(index).copied().unwrap_or(false);
-                    format!("    {name}: {}", json_value(value, is_numeric))
-                });
-                format!("  {{\n{}\n  }}", fields.collect::<Vec<_>>().join(",\n"))
-            });
+            let objects = rows.iter().map(|row| json_object(columns, numeric, row));
             let objects = objects.collect::<Vec<_>>();
             if objects.is_empty() {
                 return "[]".into();
@@ -78,6 +72,202 @@ pub fn rows_to_inserts(
         lines.push(format!("INSERT INTO {target} ({names}) VALUES ({values});"));
     }
     Ok(lines.join("\n"))
+}
+
+fn csv_header(columns: &[String]) -> String {
+    let names = columns.iter().map(|name| csv_text(name));
+    names.collect::<Vec<_>>().join(",")
+}
+
+fn csv_line(row: &[Value]) -> String {
+    let cells = row.iter().map(|value| match value.display() {
+        // NULL has no quotes, and an empty text has quotes.
+        None => String::new(),
+        Some(text) if text.is_empty() => "\"\"".into(),
+        Some(text) => csv_text(&text),
+    });
+    cells.collect::<Vec<_>>().join(",")
+}
+
+fn json_object(columns: &[String], numeric: &[bool], row: &[Value]) -> String {
+    let fields = row.iter().enumerate().map(|(index, value)| {
+        let name = json_text(columns.get(index).map_or("", String::as_str));
+        let is_numeric = numeric.get(index).copied().unwrap_or(false);
+        format!("    {name}: {}", json_value(value, is_numeric))
+    });
+    format!("  {{\n{}\n  }}", fields.collect::<Vec<_>>().join(",\n"))
+}
+
+/// The state of a long work with a file. The app reads it while the work runs.
+#[derive(Debug, Default)]
+pub struct Progress {
+    rows: AtomicU64,
+    stopped: AtomicBool,
+}
+
+impl Progress {
+    pub fn rows(&self) -> u64 {
+        self.rows.load(Ordering::Relaxed)
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn add(&self, rows: u64) {
+        self.rows.fetch_add(rows, Ordering::Relaxed);
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        match self.stopped.load(Ordering::SeqCst) {
+            true => Err(Error::Stopped),
+            false => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileFormat {
+    Csv,
+    Json,
+    /// INSERT statements for this table.
+    Sql(Dialect, TableRef),
+}
+
+/// One INSERT with many rows is faster than one INSERT for each row.
+const ROWS_IN_INSERT: u64 = 100;
+
+/// Writes rows to a file, one by one, so the size of the table is not a limit.
+///
+/// The file gets its name only when it is complete. As a result, a fault never leaves a part of the
+/// rows, and it never removes the file that was there.
+pub struct FileWriter {
+    out: Option<BufWriter<File>>,
+    path: PathBuf,
+    temporary: PathBuf,
+    format: FileFormat,
+    numeric: Vec<bool>,
+    columns: Vec<String>,
+    progress: Arc<Progress>,
+}
+
+impl FileWriter {
+    /// `numeric` marks the columns that contain only numbers.
+    pub fn create(
+        path: &Path,
+        format: FileFormat,
+        numeric: Vec<bool>,
+        progress: Arc<Progress>,
+    ) -> Result<Self> {
+        let temporary = path.with_file_name(format!(".{}.part", uuid::Uuid::new_v4()));
+        let file = File::create_new(&temporary).map_err(|source| Error::File {
+            path: path.display().to_string(),
+            source,
+        })?;
+        Ok(Self {
+            out: Some(BufWriter::new(file)),
+            path: path.into(),
+            temporary,
+            format,
+            numeric,
+            columns: Vec::new(),
+            progress,
+        })
+    }
+
+    fn write(&mut self, text: &str) -> Result<()> {
+        let Some(out) = &mut self.out else {
+            return Ok(());
+        };
+        out.write_all(text.as_bytes())
+            .map_err(|error| self.error(error))
+    }
+
+    fn error(&self, source: std::io::Error) -> Error {
+        Error::File {
+            path: self.path.display().to_string(),
+            source,
+        }
+    }
+
+    /// Call this one time, before the first row.
+    pub fn columns(&mut self, columns: Vec<String>) -> Result<()> {
+        self.columns = columns;
+        match &self.format {
+            FileFormat::Csv => self.write(&(csv_header(&self.columns) + "\n")),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn row(&mut self, row: &[Value]) -> Result<()> {
+        self.progress.check()?;
+        let count = self.progress.rows();
+        let text = match &self.format {
+            FileFormat::Csv => csv_line(row) + "\n",
+            FileFormat::Json => {
+                let start = if count == 0 { "[\n" } else { ",\n" };
+                format!("{start}{}", json_object(&self.columns, &self.numeric, row))
+            }
+            FileFormat::Sql(dialect, table) => {
+                let values = row.iter().map(|value| value.literal(*dialect));
+                let values = values.collect::<Result<Vec<_>>>()?.join(", ");
+                if count.is_multiple_of(ROWS_IN_INSERT) {
+                    let end = if count == 0 { "" } else { ";\n" };
+                    let start = insert_start(*dialect, table, &self.columns);
+                    format!("{end}{start}\n({values})")
+                } else {
+                    format!(",\n({values})")
+                }
+            }
+        };
+        self.write(&text)?;
+        self.progress.add(1);
+        Ok(())
+    }
+
+    /// Gives the file its name. Returns the number of rows.
+    pub fn finish(mut self) -> Result<u64> {
+        self.progress.check()?;
+        let count = self.progress.rows();
+        self.write(match (&self.format, count) {
+            (FileFormat::Csv, _) => "",
+            (FileFormat::Json, 0) => "[]\n",
+            (FileFormat::Json, _) => "\n]\n",
+            (FileFormat::Sql(..), 0) => "-- The table has no rows.\n",
+            (FileFormat::Sql(..), _) => ";\n",
+        })?;
+        if let Some(out) = self.out.take() {
+            // The buffer can still find a full disk here.
+            let file = out.into_inner().map_err(|e| self.error(e.into_error()))?;
+            file.sync_all().map_err(|error| self.error(error))?;
+        }
+        std::fs::rename(&self.temporary, &self.path).map_err(|error| self.error(error))?;
+        Ok(count)
+    }
+}
+
+impl Drop for FileWriter {
+    fn drop(&mut self) {
+        // After `finish`, this file does not exist.
+        _ = std::fs::remove_file(&self.temporary);
+    }
+}
+
+fn insert_start(dialect: Dialect, table: &TableRef, columns: &[String]) -> String {
+    let table = match dialect {
+        // The schema is the name of the database. With it, an import into a copy would change the
+        // original database.
+        Dialect::MySql => dialect.quote_ident(&table.name),
+        _ => table.quoted(dialect),
+    };
+    let names = columns.iter().map(|name| dialect.quote_ident(name));
+    let names = names.collect::<Vec<_>>().join(", ");
+    // Without this, PostgreSQL refuses a value for `GENERATED ALWAYS AS IDENTITY`.
+    let identity = match dialect {
+        Dialect::Postgres => " OVERRIDING SYSTEM VALUE",
+        _ => "",
+    };
+    format!("INSERT INTO {table} ({names}){identity} VALUES")
 }
 
 fn csv_text(text: &str) -> String {
@@ -209,6 +399,50 @@ mod tests {
             "INSERT INTO \"s\".\"t\" (\"id\", \"a \"\"b\"\"\") VALUES ('2', NULL);\n\
              INSERT INTO \"s\".\"t\" (\"id\", \"a \"\"b\"\"\") VALUES ('007', '');"
         );
+    }
+
+    #[test]
+    fn writes_a_file_only_when_it_is_complete() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("out");
+        let (columns, rows) = rows();
+        let export = |format: FileFormat, count: usize| {
+            let progress = Arc::new(Progress::default());
+            let numeric = vec![true, false];
+            let mut file = FileWriter::create(&path, format, numeric, progress).unwrap();
+            file.columns(columns.clone()).unwrap();
+            for row in rows.iter().cycle().take(count) {
+                file.row(row).unwrap();
+            }
+            file
+        };
+        let read = || std::fs::read_to_string(&path).unwrap();
+
+        // The file has the same text as the clipboard.
+        assert_eq!(export(FileFormat::Csv, 3).finish().unwrap(), 3);
+        assert_eq!(read(), rows_to_text(Format::Csv, &columns, &[], &rows));
+        export(FileFormat::Json, 3).finish().unwrap();
+        let text = rows_to_text(Format::Json, &columns, &[true, false], &rows);
+        assert_eq!(read(), text + "\n");
+        export(FileFormat::Json, 0).finish().unwrap();
+        assert_eq!(read(), "[]\n");
+
+        // An export that stops keeps the old file, and it leaves no other file.
+        drop(export(FileFormat::Csv, 2));
+        let stopped = export(FileFormat::Csv, 2);
+        stopped.progress.stop();
+        assert!(matches!(stopped.finish(), Err(Error::Stopped)));
+        assert_eq!(read(), "[]\n");
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+
+        let table = TableRef::new(Some("shop"), "t");
+        export(FileFormat::Sql(Dialect::MySql, table), 101)
+            .finish()
+            .unwrap();
+        let sql = read();
+        let statements = crate::sql::split(&sql, Dialect::MySql);
+        assert_eq!(statements.len(), 2);
+        assert!(sql.starts_with("INSERT INTO `t` (`id`, `a \"b\"`) VALUES\n('1234"));
     }
 
     #[test]

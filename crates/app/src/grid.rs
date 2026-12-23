@@ -123,6 +123,15 @@ impl GridDelegate {
         self.editor = None;
     }
 
+    pub fn names(&self) -> Vec<String> {
+        let columns = self.columns.iter();
+        columns.map(|column| column.name.to_string()).collect()
+    }
+
+    pub fn numeric(&self) -> &[bool] {
+        &self.numeric
+    }
+
     /// Keeps the widths that the user sets with the mouse.
     pub fn set_widths(&mut self, widths: &[Pixels]) {
         for (column, width) in self.columns.iter_mut().zip(widths) {
@@ -543,11 +552,7 @@ fn copied_text(
     if let (CopyFormat::Text, TableSelection::Cell(row, column)) = (format, grid.selection()) {
         return Ok(Some(delegate.text(row, column).unwrap_or_default()));
     }
-    let columns: Vec<String> = delegate
-        .columns
-        .iter()
-        .map(|c| c.name.to_string())
-        .collect();
+    let columns = delegate.names();
     let rows: Vec<Vec<Value>> = selected_rows(grid, cx)
         .into_iter()
         .map(|row| {
