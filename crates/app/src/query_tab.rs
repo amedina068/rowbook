@@ -24,9 +24,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rowbook_core::{
-    Connection, ConnectionConfig, Dialect, Error, ResultSet, SafeMode,
+    Connection, ConnectionConfig, Dialect, Error, HistoryEntry, Outcome, ResultSet, SafeMode,
     config::Decision,
     export::FileFormat,
+    history,
     queries::{is_from_agent, rename, title},
     sql::{self, split, statement_at},
 };
@@ -75,6 +76,11 @@ impl EventEmitter<TablesChanged> for QueryTab {}
 pub struct SqlChanged(pub String);
 
 impl EventEmitter<SqlChanged> for QueryTab {}
+
+/// A statement ran, with or without an error.
+pub struct Ran(pub HistoryEntry);
+
+impl EventEmitter<Ran> for QueryTab {}
 
 impl EventEmitter<StartExport> for QueryTab {}
 
@@ -405,12 +411,23 @@ impl QueryTab {
         }));
         cx.notify();
         let driver = self.connection.clone();
+        // The history keeps the mark of an agent, because Rowbook asks before it runs such SQL.
+        let text = self.editor.read(cx).value();
+        let mark = match is_from_agent(&text) {
+            true => format!("-- {}\n", title(&text)),
+            false => String::new(),
+        };
         self.run = Some(cx.spawn_in(window, async move |this, cx| {
             for (index, statement) in statements.into_iter().enumerate() {
                 let driver = driver.clone();
                 let started = Instant::now();
                 let changes_tables = sql::changes_tables(&statement, driver.dialect());
                 let sql = statement.clone();
+                // The first statement already contains the mark.
+                let ran = match is_from_agent(&statement) {
+                    true => statement.clone(),
+                    false => format!("{mark}{statement}"),
+                };
                 let result =
                     runtime::run(async move { driver.query(&statement, MAX_ROWS).await }).await;
                 let elapsed = started.elapsed();
@@ -430,6 +447,23 @@ impl QueryTab {
                             Output::Error(text.into())
                         }
                     };
+                    let outcome = match &output {
+                        Output::Rows {
+                            count, truncated, ..
+                        } => Outcome::Rows(*count as u64, *truncated),
+                        Output::Changed(count) => Outcome::Changed(*count),
+                        Output::Stopped => Outcome::Stopped,
+                        Output::Error(_) => Outcome::Failed,
+                    };
+                    cx.emit(Ran(HistoryEntry {
+                        time: history::now(),
+                        database: match this.dialect() {
+                            Dialect::Sqlite => String::new(),
+                            _ => this.connection.database(),
+                        },
+                        sql: ran,
+                        outcome,
+                    }));
                     if changes_tables && !failed {
                         cx.emit(TablesChanged);
                     }

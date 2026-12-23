@@ -8,6 +8,7 @@ actions!(
         AddRow,
         CancelEdit,
         ClearFilters,
+        ClearHistory,
         CloseWindow,
         ConnectAgents,
         CopyCell,
@@ -43,6 +44,7 @@ actions!(
         SetDefault,
         SetNull,
         ShowAll,
+        ShowHistory,
         ShowStructure,
         ShowValue,
         SidebarDown,
@@ -77,6 +79,11 @@ pub fn init(cx: &mut App) {
         bind("secondary-p", OpenPalette, Some("Workspace")),
         bind("secondary-t", NewQuery, Some("Workspace")),
         bind("secondary-e", NewQuery, Some("Workspace")),
+        #[cfg(target_os = "macos")]
+        bind("cmd-y", ShowHistory, Some("Workspace")),
+        // Control-Y is Redo in the editor.
+        #[cfg(not(target_os = "macos"))]
+        bind("ctrl-shift-y", ShowHistory, Some("Workspace")),
         bind("secondary-w", CloseWindow, None),
         #[cfg(target_os = "macos")]
         bind("cmd-h", Hide, None),
@@ -188,6 +195,7 @@ pub fn init(cx: &mut App) {
             "Go",
             vec![
                 MenuItem::action("Open Anything", OpenPalette),
+                MenuItem::action("Query History", ShowHistory),
                 MenuItem::action("Search Tables", FocusSearch),
                 MenuItem::action("Filter", Find),
                 MenuItem::action("Sort by Column", SortColumn),
