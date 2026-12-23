@@ -3,7 +3,10 @@
 mod filters;
 mod value_panel;
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -32,8 +35,8 @@ use crate::{
     catalog::SharedCatalog,
     dialogs::{self, Review, Unsaved},
     grid::{
-        CellEditor, CopyFormat, GridDelegate, GridEvent, copy_rows, next_range_end, select_range,
-        selected_rows,
+        CellEditor, CopyFormat, GridDelegate, GridEvent, copy_rows, move_range, new_grid,
+        select_to, selected_rows, track_selection,
     },
     runtime,
     ui::content_bar,
@@ -63,6 +66,36 @@ pub struct OpenRow {
 
 impl EventEmitter<OpenRow> for TableTab {}
 
+/// Tells if one read of rows waits, runs, or must not start.
+#[derive(Default)]
+struct Ticket {
+    runs: AtomicBool,
+    stopped: AtomicBool,
+}
+
+struct Started<'a>(&'a Ticket);
+
+impl Ticket {
+    /// `None` if the read must not start.
+    fn start(&self) -> Option<Started<'_>> {
+        self.runs.store(true, Ordering::SeqCst);
+        let started = Started(self);
+        (!self.stopped.load(Ordering::SeqCst)).then_some(started)
+    }
+
+    /// `true` if the read runs now, so the server must stop it.
+    fn stop(&self) -> bool {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.runs.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Started<'_> {
+    fn drop(&mut self) {
+        self.0.runs.store(false, Ordering::SeqCst);
+    }
+}
+
 pub struct TableTab {
     session: Session,
     catalog: SharedCatalog,
@@ -74,16 +107,14 @@ pub struct TableTab {
     show_panel: bool,
     panel: Option<ValuePanel>,
     foreign_keys: Option<Vec<ForeignKey>>,
-    /// The first row of a range. The other end is the selected row.
-    anchor: usize,
-    /// The column of the last selected cell.
-    column: usize,
     total: Option<u64>,
     counting: bool,
     loading: bool,
     saving: bool,
     error: Option<SharedString>,
     load: Option<Task<()>>,
+    /// The state of the last read of rows.
+    ticket: Arc<Ticket>,
     /// The number of the newest load. An older one must not show its rows.
     turn: usize,
     more: Option<Task<()>>,
@@ -101,42 +132,28 @@ impl TableTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let grid = cx.new(|cx| {
-            TableState::new(GridDelegate::default(), window, cx)
-                .cell_selectable(true)
-                .row_header(false)
-                .col_selectable(false)
-                .loop_selection(false)
-                .multiple(true)
-        });
+        let grid = new_grid(GridDelegate::default(), window, cx);
         let events = vec![
             cx.subscribe_in(
                 &grid,
                 window,
-                |this, _, event: &TableEvent, window, cx| match event {
-                    TableEvent::DoubleClickedCell(row, column) => {
-                        this.edit(*row, *column, window, cx);
+                |this, grid, event: &TableEvent, window, cx| {
+                    track_selection(grid, event, cx);
+                    match event {
+                        TableEvent::DoubleClickedCell(row, column) => {
+                            this.edit(*row, *column, window, cx);
+                        }
+                        TableEvent::SelectCell(..)
+                        | TableEvent::SelectRow(_)
+                        | TableEvent::ClearSelection => {
+                            this.keep_panel(window, cx);
+                            this.update_panel(window, cx);
+                        }
+                        TableEvent::ColumnWidthsChanged(widths) => {
+                            grid.update(cx, |grid, _| grid.delegate_mut().set_widths(widths));
+                        }
+                        _ => {}
                     }
-                    TableEvent::SelectCell(row, column) => {
-                        (this.anchor, this.column) = (*row, *column);
-                        this.keep_panel(window, cx);
-                        this.update_panel(window, cx);
-                    }
-                    // One row is not a range. A cell lets the arrow keys go to each column.
-                    TableEvent::SelectRow(row)
-                        if this.grid.read(cx).selected_row_count(cx) == 1 =>
-                    {
-                        this.select_cell(*row, this.column, cx);
-                    }
-                    TableEvent::SelectRow(_) | TableEvent::ClearSelection => {
-                        this.keep_panel(window, cx);
-                        this.update_panel(window, cx);
-                    }
-                    TableEvent::ColumnWidthsChanged(widths) => {
-                        let grid = this.grid.clone();
-                        grid.update(cx, |grid, _| grid.delegate_mut().set_widths(widths));
-                    }
-                    _ => {}
                 },
             ),
             cx.subscribe_in(&grid, window, |this, _, event: &GridEvent, window, cx| {
@@ -154,14 +171,13 @@ impl TableTab {
             show_panel: false,
             panel: None,
             foreign_keys: None,
-            anchor: 0,
-            column: 0,
             total: None,
             counting: false,
             loading: false,
             saving: false,
             error: None,
             load: None,
+            ticket: Arc::default(),
             turn: 0,
             more: None,
             count: None,
@@ -200,6 +216,12 @@ impl TableTab {
         self.grid.clone()
     }
 
+    #[cfg(test)]
+    pub fn panel_text(&self, cx: &App) -> Option<String> {
+        let panel = self.panel.as_ref()?;
+        Some(panel.input.read(cx).value().to_string())
+    }
+
     fn read_only_reason(&self, columns: &[ColumnInfo]) -> Option<&'static str> {
         if self.session.config.safe_mode == SafeMode::ReadOnly {
             Some("Read-only connection")
@@ -214,7 +236,9 @@ impl TableTab {
 
     /// Shows the new data of the server when the user comes back to the table.
     pub fn revisit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.change_count(cx) == 0 && self.is_idle() {
+        // A reload removes the undo steps, and the user can still want them after a discard.
+        let can_undo = self.grid.read(cx).delegate().changes.can_undo();
+        if self.change_count(cx) == 0 && !can_undo && self.is_idle() {
             self.reload(window, cx);
         }
     }
@@ -230,7 +254,7 @@ impl TableTab {
 
     /// Reads the rows after `last`, or the first rows.
     fn fetch(
-        &self,
+        &mut self,
         offset: usize,
         last: Option<Vec<Value>>,
         limit: usize,
@@ -244,7 +268,12 @@ impl TableTab {
             ..self.query.clone()
         };
         let known_keys = self.foreign_keys.clone();
+        let ticket = Arc::new(Ticket::default());
+        self.ticket = ticket.clone();
+        let turn = self.session.turn.clone();
         runtime::run(async move {
+            let _turn = turn.lock().await;
+            let _started = ticket.start().ok_or(Error::Stopped)?;
             let columns = driver.columns(&query.table).await?;
             let sql = query.select(driver.dialect(), &columns)?;
             let result = driver.query(&sql, query.limit).await?;
@@ -263,24 +292,30 @@ impl TableTab {
 
     /// Reads the rows again from the first one. The grid keeps its position.
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The server must stop the old load before the new one starts. If not, the stop can hit the
-        // new one, because both use the same session.
-        let old = self.load.take().filter(|_| self.loading);
+        // The server must stop the old reads before the new one starts. If not, the stop can hit
+        // the new one, because both use the same session.
+        let load = self.load.take().filter(|_| self.loading);
+        let old: Vec<_> = load.into_iter().chain(self.more.take()).collect();
+        let ticket = self.ticket.clone();
         self.turn += 1;
         let turn = self.turn;
         self.loading = true;
         self.error = None;
-        self.more = None;
         cx.notify();
         let shown = self.grid.read(cx).delegate().rows.len();
         let limit = shown.clamp(PAGE, MAX_RELOAD);
         let session = self.session.browse.clone();
         self.load = Some(cx.spawn_in(window, async move |this, cx| {
-            if let Some(old) = old {
+            if !old.is_empty() && ticket.stop() {
                 _ = runtime::run(async move { session.cancel().await }).await;
+            }
+            for old in old {
                 old.await;
             }
-            let Ok(work) = this.update(cx, |this, _| this.fetch(0, None, limit)) else {
+            let work = this.update(cx, |this, _| {
+                (this.turn == turn).then(|| this.fetch(0, None, limit))
+            });
+            let Ok(Some(work)) = work else {
                 return;
             };
             let result = work.await;
@@ -290,14 +325,25 @@ impl TableTab {
                     return;
                 }
                 this.loading = false;
-                if std::mem::take(&mut this.saving) {
+                let saved = std::mem::take(&mut this.saving);
+                if saved {
                     // The database has these changes now. If the reload failed, a second save must
                     // not send them again.
                     this.clear_changes(cx);
                 }
                 match result {
                     Ok(page) => this.show(page, limit, window, cx),
-                    Err(error) => this.error = Some(error.to_string().into()),
+                    Err(error) => {
+                        let start = if saved {
+                            "The changes are saved, but Tablero cannot show the new rows. "
+                        } else {
+                            ""
+                        };
+                        this.error = Some(format!("{start}{error}").into());
+                        // The next page of the new query does not fit after the old rows.
+                        this.grid
+                            .update(cx, |grid, _| grid.delegate_mut().has_more = false);
+                    }
                 }
                 cx.notify();
             });
@@ -359,10 +405,16 @@ impl TableTab {
             .query
             .can_continue(self.session.browse.dialect(), &grid.info);
         let last = grid.rows.last().filter(|_| can_continue).cloned();
-        let work = self.fetch(grid.rows.len(), last, PAGE);
+        let shown = grid.rows.len();
+        let work = self.fetch(shown, last, PAGE);
+        let turn = self.turn;
         self.more = Some(cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             _ = this.update(cx, |this, cx| {
+                // A new load replaces all rows.
+                if this.turn != turn {
+                    return;
+                }
                 this.more = None;
                 match result {
                     Ok(page) => this.append(&page.columns, page.result, cx),
@@ -447,8 +499,10 @@ impl TableTab {
             GridEvent::Sort(sort) => self.sort(sort, window, cx),
             GridEvent::Edit(row, column) => self.edit(row, column, window, cx),
             GridEvent::Set(row, column, value) => self.set(row, column, value, cx),
-            GridEvent::ToggleDelete(rows) => self.toggle_delete(&rows, cx),
-            GridEvent::SelectTo(row) => self.select_to(row, cx),
+            GridEvent::ToggleDelete(rows) => self.toggle_delete(&rows, window, cx),
+            GridEvent::SelectTo(row) => {
+                self.grid.update(cx, |grid, cx| select_to(grid, row, cx));
+            }
             GridEvent::Copy(format) => self.copy_as(format, window, cx),
             GridEvent::ShowValue => self.edit_in_panel(window, cx),
             GridEvent::FollowKey => self.follow_key(&FollowKey, window, cx),
@@ -574,12 +628,15 @@ impl TableTab {
         self.change_grid(cx, |grid| grid.changes.set(row, column, value, &grid.rows));
     }
 
-    fn toggle_delete(&mut self, rows: &[usize], cx: &mut Context<Self>) {
+    fn toggle_delete(&mut self, rows: &[usize], window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_edit(true, window, cx);
         self.change_grid(cx, |grid| {
             if grid.editable {
                 grid.changes.toggle_delete(rows, grid.rows.len());
             }
         });
+        // A new row that goes away moves the rows after it.
+        self.update_panel(window, cx);
     }
 
     fn add_row(&mut self, _: &AddRow, window: &mut Window, cx: &mut Context<Self>) {
@@ -619,9 +676,9 @@ impl TableTab {
         }
     }
 
-    fn delete_selected(&mut self, _: &DeleteRow, _: &mut Window, cx: &mut Context<Self>) {
+    fn delete_selected(&mut self, _: &DeleteRow, window: &mut Window, cx: &mut Context<Self>) {
         let rows = selected_rows(self.grid.read(cx), cx);
-        self.toggle_delete(&rows, cx);
+        self.toggle_delete(&rows, window, cx);
     }
 
     fn set_selected(&mut self, value: NewValue, window: &mut Window, cx: &mut Context<Self>) {
@@ -649,17 +706,8 @@ impl TableTab {
         }
     }
 
-    /// Selects the rows from the anchor to `row`.
-    fn select_to(&mut self, row: usize, cx: &mut Context<Self>) {
-        let anchor = self.anchor;
-        self.grid
-            .update(cx, |grid, cx| select_range(grid, anchor, row, cx));
-    }
-
     fn move_range(&mut self, down: bool, cx: &mut Context<Self>) {
-        if let Some(row) = next_range_end(self.grid.read(cx), down) {
-            self.select_to(row, cx);
-        }
+        self.grid.update(cx, |grid, cx| move_range(grid, down, cx));
     }
 
     /// The row in another table that the selected cell names.

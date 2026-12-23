@@ -432,14 +432,34 @@ impl Workspace {
     fn forget_empty_queries(&mut self, cx: &mut Context<Self>) {
         // An empty query has no file, so remove the file before the query goes away.
         _ = self.write_queries();
+        let works: HashSet<_> = self
+            .editors
+            .keys()
+            .filter(|id| self.has_work(id, cx))
+            .cloned()
+            .collect();
         let active = self.active.clone();
-        let keep = |id: &str| active == Some(Item::Query(id.to_string()));
+        let keep = |id: &str| active == Some(Item::Query(id.to_string())) || works.contains(id);
         self.queries
             .retain(|query| !query.is_empty() || keep(&query.id));
         let queries = &self.queries;
         self.editors
             .retain(|id, _| queries.iter().any(|query| &query.id == id));
         self.update_rows(cx);
+    }
+
+    #[cfg(test)]
+    pub fn has_open_transaction(&self, cx: &App) -> bool {
+        let mut tabs = self.editors.values();
+        tabs.any(|(tab, _)| tab.read(cx).in_transaction())
+    }
+
+    /// `true` if the query runs or has an open transaction. The end of its tab stops both.
+    fn has_work(&self, id: &str, cx: &App) -> bool {
+        self.editors.get(id).is_some_and(|(tab, _)| {
+            let tab = tab.read(cx);
+            tab.in_transaction() || !tab.is_idle()
+        })
     }
 
     fn delete_query(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -465,16 +485,22 @@ impl Workspace {
         let Some(query) = self.queries.iter().find(|query| query.id == id) else {
             return;
         };
-        if query.is_empty() {
+        let has_work = self.has_work(&id, cx);
+        if query.is_empty() && !has_work {
             return self.delete_query(&id, window, cx);
         }
+        let text = if has_work {
+            "This also stops the query and rolls back its open transaction."
+        } else {
+            "This removes the text of the query. The database does not change."
+        };
         let title = format!("Delete “{}”?", dialogs::short(query.title()));
         let this = cx.entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (this, id) = (this.clone(), id.clone());
             alert
                 .title(title.clone())
-                .description("This removes the text of the query. The database does not change.")
+                .description(text)
                 .show_cancel(true)
                 .ok_text("Delete")
                 .ok_variant(ButtonVariant::Danger)
@@ -552,12 +578,11 @@ impl Workspace {
         {
             return window.push_notification(SAVING, cx);
         }
-        let editors = self.editors.values();
+        let tabs = || self.editors.values().map(|(tab, _)| tab.read(cx));
         let unsaved = Unsaved {
             changes: self.change_count(cx),
-            transactions: editors
-                .filter(|(tab, _)| tab.read(cx).in_transaction())
-                .count(),
+            transactions: tabs().filter(|tab| tab.in_transaction()).count(),
+            running: tabs().filter(|tab| !tab.is_idle()).count(),
         };
         if unsaved.is_empty() {
             return then(window, cx);

@@ -295,6 +295,10 @@ impl Driver for Postgres {
         }
     }
 
+    fn in_transaction(&self) -> Option<bool> {
+        None
+    }
+
     async fn cancel(&self) -> Result<()> {
         Ok(self.cancel.cancel_query(self.connector.clone()).await?)
     }

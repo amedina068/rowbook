@@ -104,14 +104,6 @@ pub enum ConnectionColor {
 }
 
 impl ConnectionColor {
-    pub const ALL: [ConnectionColor; 5] = [
-        ConnectionColor::Red,
-        ConnectionColor::Orange,
-        ConnectionColor::Green,
-        ConnectionColor::Blue,
-        ConnectionColor::Purple,
-    ];
-
     pub fn label(self) -> &'static str {
         match self {
             ConnectionColor::Red => "Red",
@@ -220,7 +212,14 @@ impl ConnectionConfig {
             match (key.to_lowercase().as_str(), value.as_ref()) {
                 ("name", name) => config.name = name.into(),
                 // PostgreSQL uses `sslmode`, and MySQL uses `ssl-mode`.
-                ("sslmode" | "ssl-mode", mode) => config.tls = tls_mode(mode)?,
+                ("sslmode" | "ssl-mode" | "ssl_mode", mode) => config.tls = tls_mode(mode)?,
+                // Without this, the connection could be less safe than the URL says.
+                (key, _) if key.contains("ssl") || key.contains("tls") => {
+                    return Err(Error::Url(format!(
+                        "Tablero does not know the option {key}. Use sslmode=require or \
+                         sslmode=verify-full."
+                    )));
+                }
                 _ => {}
             }
         }
@@ -419,13 +418,17 @@ mod tests {
             ("sslmode=require", TlsMode::Required),
             ("ssl-mode=REQUIRED", TlsMode::Required),
             ("ssl-mode=VERIFY_IDENTITY", TlsMode::VerifyFull),
+            ("ssl_mode=VERIFY_IDENTITY", TlsMode::VerifyFull),
             ("SslMode=verify-ca", TlsMode::VerifyFull),
             ("sslmode=prefer", TlsMode::Preferred),
         ] {
             let url = format!("mysql://root@db.example.com/a?{query}");
             assert_eq!(ConnectionConfig::from_url(&url).unwrap().0.tls, expected);
         }
-        assert!(ConnectionConfig::from_url("mysql://a/b?ssl-mode=stricter").is_err());
+        for query in ["ssl-mode=stricter", "ssl=true", "tlsMode=1"] {
+            let url = format!("mysql://a/b?{query}");
+            assert!(ConnectionConfig::from_url(&url).is_err(), "{query}");
+        }
 
         let (config, password) = ConnectionConfig::from_url(
             "postgres+ssh://deploy@web.example.com:2222/ana:secret@10.0.0.5/shop?sslmode=require",

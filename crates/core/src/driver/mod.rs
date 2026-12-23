@@ -35,10 +35,13 @@ trait Driver: Send + Sync {
     async fn foreign_keys(&self, table: &TableRef) -> Result<Vec<ForeignKey>>;
 
     /// Runs one statement. Keeps a maximum of `max_rows` rows. If `stop_early` is set, it stops the
-    /// server at the limit. Without it, it reads the other rows and drops them.
+    /// server at the limit. Without it, a server driver reads the other rows and drops them.
     async fn query(&self, sql: &str, max_rows: usize, stop_early: bool) -> Result<ResultSet>;
 
     async fn commit(&self, statements: &[String]) -> Result<()>;
+
+    /// `true` if the last statement left a transaction open. `None` if the server does not say it.
+    fn in_transaction(&self) -> Option<bool>;
 
     async fn cancel(&self) -> Result<()>;
 }
@@ -46,7 +49,7 @@ trait Driver: Send + Sync {
 /// For a query that must run to its end.
 const NO_STOP: Option<fn() -> std::future::Ready<()>> = None;
 
-/// The address to open. It is different from the host in the config if there is an SSH tunnel.
+/// The SSH tunnel to the server, if the config has one. The driver connects to its local port.
 struct Endpoint {
     tunnel: Option<Tunnel>,
 }
@@ -217,14 +220,17 @@ impl Connection {
             self.live_session().await?
         };
         // A stop is an error for the server, and an error ends the work of a transaction.
-        let stop_early = !self.in_transaction() && !sql::risk(sql, self.dialect()).writes;
+        let stop_early = !self.in_transaction() && sql::can_stop_early(sql, self.dialect());
         self.unfinished.store(true, Ordering::SeqCst);
         let result = session.query(sql, max_rows, stop_early).await;
         self.unfinished.store(false, Ordering::SeqCst);
-        // A read-only connection ends its transaction after each statement.
-        if result.is_ok()
-            && self.config.safe_mode != SafeMode::ReadOnly
-            && let Some(open) = sql::transaction_after(sql, self.dialect())
+        let open = match session.in_transaction() {
+            None if result.is_ok() => sql::transaction_after(sql, self.dialect()),
+            open => open,
+        };
+        // A read-only connection has nothing to commit.
+        if self.config.safe_mode != SafeMode::ReadOnly
+            && let Some(open) = open
         {
             self.in_transaction.store(open, Ordering::SeqCst);
         }

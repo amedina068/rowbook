@@ -17,6 +17,8 @@ fn scan(sql: &str, dialect: Dialect) -> Vec<(Token, Range<usize>)> {
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
     let mut at = 0;
+    // The end of the last `E'...'` text of PostgreSQL.
+    let mut escape_end = None;
     while at < bytes.len() {
         let start = at;
         let rest = &sql[at..];
@@ -29,11 +31,25 @@ fn scan(sql: &str, dialect: Dialect) -> Vec<(Token, Range<usize>)> {
         } else if matches!(byte, b'\'' | b'"' | b'`') {
             let escape_string = byte == b'\''
                 && dialect == Dialect::Postgres
-                && matches!(tokens.last(), Some((Token::Word(word), range))
-                    if word == "E" && range.end == start);
+                && match tokens.last() {
+                    Some((Token::Word(word), range)) => word == "E" && range.end == start,
+                    // The text continues if a new line is between its two parts.
+                    Some((_, range)) => {
+                        escape_end == Some(range.end)
+                            && sql[range.end..start].contains(['\n', '\r'])
+                    }
+                    None => false,
+                };
             let backslash = escape_string || (dialect == Dialect::MySql && byte != b'`');
             at += quoted_len(rest.as_bytes(), backslash);
+            if escape_string {
+                escape_end = Some(at);
+            }
             tokens.push((Token::Symbol(byte as char), start..at));
+        } else if byte == b'[' && dialect == Dialect::Sqlite {
+            // SQLite also accepts the quotes of SQL Server for a name.
+            at += rest.find(']').map_or(rest.len(), |end| end + 1);
+            tokens.push((Token::Symbol('['), start..at));
         } else if byte == b'$'
             && dialect == Dialect::Postgres
             && let Some(len) = dollar_quoted_len(rest)
@@ -314,6 +330,89 @@ pub fn risk(sql: &str, dialect: Dialect) -> Risk {
     }
 }
 
+/// `true` if a stop in the middle of the statement loses nothing. A server that stops a statement
+/// also removes the effects of its functions, for example in `SELECT archive(id) FROM orders`.
+pub fn can_stop_early(sql: &str, dialect: Dialect) -> bool {
+    /// Words with a parenthesis that have no effect on the data.
+    const SAFE: &[&str] = &[
+        "ABS",
+        "ALL",
+        "AND",
+        "ANY",
+        "ARRAY_AGG",
+        "AS",
+        "AVG",
+        "BY",
+        "CAST",
+        "CEIL",
+        "CHAR",
+        "COALESCE",
+        "CONCAT",
+        "COUNT",
+        "DATE",
+        "DATE_TRUNC",
+        "DECIMAL",
+        "DISTINCT",
+        "ELSE",
+        "EXISTS",
+        "EXCEPT",
+        "EXTRACT",
+        "FILTER",
+        "FLOOR",
+        "FROM",
+        "GREATEST",
+        "IFNULL",
+        "IN",
+        "INTERSECT",
+        "JOIN",
+        "LATERAL",
+        "LEAST",
+        "LEFT",
+        "LENGTH",
+        "LIKE",
+        "LOWER",
+        "MATERIALIZED",
+        "MAX",
+        "MIN",
+        "NOT",
+        "NOW",
+        "NULLIF",
+        "NUMERIC",
+        "ON",
+        "OR",
+        "OVER",
+        "PARTITION",
+        "REPLACE",
+        "RIGHT",
+        "ROUND",
+        "ROW_NUMBER",
+        "SELECT",
+        "SUBSTR",
+        "SUBSTRING",
+        "SUM",
+        "THEN",
+        "TO_CHAR",
+        "TRIM",
+        "UNION",
+        "UPPER",
+        "USING",
+        "VALUES",
+        "VARCHAR",
+        "WHEN",
+        "WHERE",
+    ];
+    let tokens = scan(sql, dialect);
+    let calls = tokens.windows(2).any(|pair| {
+        pair[1].0 == Token::Symbol('(')
+            && match &pair[0].0 {
+                Token::Word(word) => !SAFE.contains(&word.as_str()),
+                Token::Symbol(symbol) => matches!(symbol, '"' | '`' | '['),
+                _ => false,
+            }
+    });
+    !calls && !risk(sql, dialect).writes
+}
+
 /// `Some(true)` if the statement starts a transaction, and `Some(false)` if it ends one.
 pub fn transaction_after(sql: &str, dialect: Dialect) -> Option<bool> {
     let tokens = scan(sql, dialect);
@@ -421,6 +520,39 @@ mod tests {
         ] {
             assert_eq!(parts(sql, Dialect::Postgres).len(), 2, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_quote_in_a_name_or_in_a_continued_text_hides_nothing() {
+        for (sql, dialect) in [
+            (
+                "WITH a AS (SELECT 1 AS [']) DELETE FROM t --'",
+                Dialect::Sqlite,
+            ),
+            (
+                "WITH a AS (SELECT E'x'\n'\\'' AS c) DELETE FROM t --'",
+                Dialect::Postgres,
+            ),
+        ] {
+            let risk = risk(sql, dialect);
+            assert!(risk.writes && risk.no_where, "{sql}");
+        }
+        // Without a new line, or without the E, a backslash is a normal character.
+        assert_eq!(
+            parts("select 'a'\n'\\'; select 2", Dialect::Postgres).len(),
+            2
+        );
+        assert_eq!(parts("select a[1]; select 2", Dialect::Postgres).len(), 2);
+    }
+
+    #[test]
+    fn a_statement_with_an_unknown_function_runs_to_its_end() {
+        let can_stop = |sql| can_stop_early(sql, Dialect::Postgres);
+        assert!(can_stop("select * from a where b in (1, 2)"));
+        assert!(can_stop("select lower(b), count(*) from a group by 1"));
+        assert!(!can_stop("select archive(id) from a"));
+        assert!(!can_stop("select \"Archive\"(id) from a"));
+        assert!(!can_stop("delete from a"));
     }
 
     #[test]

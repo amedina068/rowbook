@@ -1,5 +1,8 @@
 use std::{
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -15,6 +18,7 @@ use crate::{
 pub struct Sqlite {
     connection: Arc<Mutex<Connection>>,
     interrupt: InterruptHandle,
+    in_transaction: Arc<AtomicBool>,
 }
 
 impl Sqlite {
@@ -43,6 +47,7 @@ impl Sqlite {
         Ok(Self {
             interrupt: connection.get_interrupt_handle(),
             connection: Arc::new(Mutex::new(connection)),
+            in_transaction: Arc::default(),
         })
     }
 
@@ -179,8 +184,13 @@ impl Driver for Sqlite {
     /// SQLite makes each row on request, so a stop at the limit needs no command.
     async fn query(&self, sql: &str, max_rows: usize, _: bool) -> Result<ResultSet> {
         let sql = sql.to_string();
-        self.with(move |connection| run(connection, &sql, max_rows))
-            .await
+        let in_transaction = self.in_transaction.clone();
+        self.with(move |connection| {
+            let result = run(connection, &sql, max_rows);
+            in_transaction.store(!connection.is_autocommit(), Ordering::SeqCst);
+            result
+        })
+        .await
     }
 
     async fn commit(&self, statements: &[String]) -> Result<()> {
@@ -198,6 +208,10 @@ impl Driver for Sqlite {
             Ok(transaction.commit()?)
         })
         .await
+    }
+
+    fn in_transaction(&self) -> Option<bool> {
+        Some(self.in_transaction.load(Ordering::SeqCst))
     }
 
     async fn cancel(&self) -> Result<()> {

@@ -12,7 +12,7 @@ const MAX_CHARS: usize = 200_000;
 pub(super) struct ValuePanel {
     row: usize,
     column: usize,
-    input: Entity<TextareaState>,
+    pub(super) input: Entity<TextareaState>,
     /// The text before the user changes it.
     shown: String,
     is_json: bool,
@@ -82,14 +82,14 @@ impl TableTab {
         let is_long = text.chars().nth(MAX_CHARS).is_some();
         let note = if is_long {
             Some("This value is too long to change here.")
+        } else if grid.can_edit(row, column) {
+            None
         } else if matches!(grid.value(row, column), Some(Value::Blob(_))) {
             Some("Binary value. Tablero does not change it.")
         } else if grid.changes.is_deleted(row) {
             Some("The save deletes this row.")
-        } else if !grid.editable {
-            Some("Read-only")
         } else {
-            None
+            Some("Read-only")
         };
         let json = if is_long { None } else { indent_json(&text) };
         let is_json = json.is_some();
@@ -122,6 +122,10 @@ impl TableTab {
 
     /// Stages the text of the panel.
     pub(super) fn keep_panel(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        // A load replaces the rows, so the text has no safe place.
+        if !self.is_idle() {
+            return;
+        }
         let Some(panel) = self.panel.as_mut().filter(|panel| panel.is_changed(cx)) else {
             return;
         };
@@ -204,7 +208,7 @@ impl TableTab {
                                 Textarea::new(&panel.input)
                                     .h(relative(1.))
                                     .appearance(false)
-                                    .readonly(panel.note.is_some())
+                                    .readonly(panel.note.is_some() || !self.is_idle())
                                     .aria_label("Value"),
                             ),
                     )

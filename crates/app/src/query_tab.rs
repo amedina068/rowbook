@@ -22,7 +22,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tablero_core::{
-    Connection, Dialect, Error, ResultSet,
+    Connection, Dialect, Error, ResultSet, SafeMode,
     config::Decision,
     queries::title,
     sql::{split, statement_at},
@@ -32,7 +32,10 @@ use crate::{
     actions::*,
     catalog::{Completions, SharedCatalog},
     dialogs::{self, Review},
-    grid::{CopyFormat, GridDelegate, GridEvent, copy_rows, next_range_end, select_range},
+    grid::{
+        CopyFormat, GridDelegate, GridEvent, copy_rows, move_range, new_grid, select_to,
+        track_selection,
+    },
     runtime,
     ui::content_bar,
     welcome::Session,
@@ -62,6 +65,11 @@ pub struct SqlChanged(pub String);
 
 impl EventEmitter<SqlChanged> for QueryTab {}
 
+/// `suggest_query` of the MCP server gives this title.
+fn is_from_agent(sql: &str) -> bool {
+    title(sql).starts_with("Agent:")
+}
+
 pub struct QueryTab {
     session: Session,
     connection: Arc<Connection>,
@@ -77,8 +85,6 @@ pub struct QueryTab {
     stopped: bool,
     run: Option<Task<()>>,
     columns: Option<Task<()>>,
-    /// The first row of a range.
-    anchor: usize,
     grid_events: Vec<Subscription>,
     _events: Subscription,
 }
@@ -97,7 +103,8 @@ impl QueryTab {
             let mut editor = EditorState::new(window, cx)
                 .language("sql")
                 .line_number(false)
-                .soft_wrap(false)
+                // The user must see all the SQL of an agent before a run.
+                .soft_wrap(is_from_agent(&sql))
                 .placeholder("Write SQL here")
                 .default_value(sql.clone());
             editor.lsp_mut().completion_provider =
@@ -123,7 +130,6 @@ impl QueryTab {
             stopped: false,
             run: None,
             columns: None,
-            anchor: 0,
             grid_events: Vec::new(),
             _events: events,
         };
@@ -225,7 +231,10 @@ impl QueryTab {
         }
         let statements: Vec<String> = ranges.into_iter().map(|r| text[r].to_string()).collect();
         let parts: Vec<&str> = statements.iter().map(String::as_str).collect();
-        let mode = self.session.config.safe_mode;
+        let mode = match self.session.config.safe_mode {
+            SafeMode::Off if is_from_agent(text) => SafeMode::ConfirmWrites,
+            mode => mode,
+        };
         match mode.decide(&parts, self.dialect()) {
             Decision::Run => self.execute(statements, window, cx),
             Decision::Refuse => {
@@ -317,22 +326,13 @@ impl QueryTab {
         let count = result.rows.len();
         let mut delegate = GridDelegate::default();
         delegate.set_data(&result.columns, result.rows, None);
-        let grid = cx.new(|cx| {
-            TableState::new(delegate, window, cx)
-                .cell_selectable(true)
-                .row_header(false)
-                .col_selectable(false)
-                .loop_selection(false)
-                .multiple(true)
-        });
+        let grid = new_grid(delegate, window, cx);
         self.grid_events = vec![
             cx.subscribe_in(&grid, window, |this, _, event: &GridEvent, window, cx| {
                 this.on_grid_event(event, window, cx);
             }),
-            cx.subscribe(&grid, |this, _, event: &TableEvent, _| {
-                if let TableEvent::SelectCell(row, _) = event {
-                    this.anchor = *row;
-                }
+            cx.subscribe(&grid, |_, grid, event: &TableEvent, cx| {
+                track_selection(&grid, event, cx);
             }),
         ]
         .into_iter()
@@ -369,7 +369,7 @@ impl QueryTab {
         .detach();
     }
 
-    fn grid(&self) -> Option<Entity<TableState<GridDelegate>>> {
+    pub fn grid(&self) -> Option<Entity<TableState<GridDelegate>>> {
         match &self.results.get(self.selected)?.output {
             Output::Rows { grid, .. } => Some(grid.clone()),
             _ => None,
@@ -388,24 +388,18 @@ impl QueryTab {
     fn on_grid_event(&mut self, event: &GridEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             GridEvent::Copy(format) => self.copy(*format, window, cx),
-            GridEvent::SelectTo(row) => self.select_to(*row, cx),
+            GridEvent::SelectTo(row) => {
+                if let Some(grid) = self.grid() {
+                    grid.update(cx, |grid, cx| select_to(grid, *row, cx));
+                }
+            }
             _ => {}
         }
     }
 
-    fn select_to(&mut self, row: usize, cx: &mut Context<Self>) {
-        let anchor = self.anchor;
-        if let Some(grid) = self.grid() {
-            grid.update(cx, |grid, cx| select_range(grid, anchor, row, cx));
-        }
-    }
-
     fn move_range(&mut self, down: bool, cx: &mut Context<Self>) {
-        let row = self
-            .grid()
-            .and_then(|grid| next_range_end(grid.read(cx), down));
-        if let Some(row) = row {
-            self.select_to(row, cx);
+        if let Some(grid) = self.grid() {
+            grid.update(cx, |grid, cx| move_range(grid, down, cx));
         }
     }
 

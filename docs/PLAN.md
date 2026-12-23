@@ -48,7 +48,7 @@ Tablero is different in its focus: a small surface, safe defaults, and a permiss
 
 ```
 crates/core   No UI. Drivers, SQL generation, staged changes, connections, keychain.
-crates/app    GPUI interface. It contains no SQL.
+crates/app    GPUI interface. Its only SQL is COMMIT and ROLLBACK.
 ```
 
 - **GPUI with gpui-kit** draws with Metal on macOS. It gives a virtual table, a code editor, and accessibility.

@@ -62,7 +62,8 @@ pub fn hex(bytes: &[u8]) -> String {
 pub enum Value {
     Null,
     Text(String),
-    /// A numeric literal. Only SQLite uses it, because each SQLite value has its own type.
+    /// A numeric literal. SQLite uses it, because each SQLite value has its own type. MySQL uses it
+    /// for `BIT`.
     Number(String),
     Blob(Vec<u8>),
 }

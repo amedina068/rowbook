@@ -224,9 +224,12 @@ impl TableQuery {
                     && column.is_key()
                     && data_type == "integer";
                 // The text of these types is not exact, or it has another order.
-                let is_exact = !["float", "real", "double", "enum", "set"]
+                let is_exact = !["float", "real", "double", "enum", "set", "json"]
                     .iter()
                     .any(|name| data_type.contains(name));
+                // MySQL compares a decimal with a text as two inexact numbers.
+                let is_exact =
+                    is_exact && !(dialect == Dialect::MySql && data_type.contains("decimal"));
                 is_row_id || (!column.nullable && is_exact)
             })
     }

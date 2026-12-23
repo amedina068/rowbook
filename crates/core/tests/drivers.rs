@@ -3,6 +3,8 @@
 
 use std::{sync::Arc, time::Duration};
 
+use tokio::io::AsyncWriteExt as _;
+
 use tablero_core::{
     ChangeSet, Connection, ConnectionConfig, ConnectionStore, Dialect, Error, Filter, FilterOp,
     NewValue, ObjectKind, SafeMode, Sort, SshConfig, TableQuery, TableRef, TlsMode, Uuid, Value,
@@ -173,9 +175,15 @@ async fn contract(target: Target) {
         let db = db.clone();
         async move { db.query(slow, 1).await }
     });
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    db.cancel().await.unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(10), running).await;
+    // A cancel before the server starts the query has no effect, so try again.
+    let stop = async {
+        while !running.is_finished() {
+            db.cancel().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        running.await
+    };
+    let result = tokio::time::timeout(Duration::from_secs(10), stop).await;
     assert!(
         result
             .expect("the cancel stops the query")
@@ -356,7 +364,7 @@ async fn agent(target: Target) {
     let count = format!("SELECT count(*) FROM {name}");
     let (sleep, attacks) = match dialect {
         Dialect::Postgres => (
-            "SELECT pg_sleep(60)",
+            format!("SELECT pg_sleep(60) AS {name}"),
             vec![
                 format!("DELETE FROM {name}"),
                 format!("SELECT 1; DELETE FROM {name}"),
@@ -369,7 +377,7 @@ async fn agent(target: Target) {
             ],
         ),
         _ => (
-            "SELECT sleep(60)",
+            format!("SELECT sleep(60) AS {name}"),
             vec![
                 format!("DELETE FROM {name}"),
                 format!("SELECT 1; DELETE FROM {name}"),
@@ -381,18 +389,28 @@ async fn agent(target: Target) {
         ),
     };
     let mut input: String = attacks.iter().map(|sql| call(1, sql)).collect();
-    // The cancel stops the query on the server, and the next call works.
-    input += &call(90, sleep);
-    input += "{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":90}}\n";
-    input += &call(91, &count);
+    input += &call(90, &sleep);
     let password = target.password.clone();
     let server = Server::with_passwords(store, Box::new(move |_| Ok(password.clone())));
     let mut output = Vec::new();
-    let work = server.serve(std::io::Cursor::new(input.into_bytes()), &mut output);
-    tokio::time::timeout(Duration::from_secs(20), work)
-        .await
-        .expect("the cancel stops the query")
-        .unwrap();
+    let (mut client, stdin) = tokio::io::duplex(64 * 1024);
+    let work = server.serve(tokio::io::BufReader::new(stdin), &mut output);
+    // The cancel stops the query on the server, and the next call works.
+    let steps = async {
+        client.write_all(input.as_bytes()).await.unwrap();
+        wait_for_sleep(&db, &name, "1").await;
+        let cancel = "{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":90}}\n";
+        client.write_all(cancel.as_bytes()).await.unwrap();
+        wait_for_sleep(&db, &name, "0").await;
+        client.write_all(call(91, &count).as_bytes()).await.unwrap();
+        // The end of the input stops the server.
+        drop(client);
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(work, steps) })
+            .await
+            .expect("the cancel stops the query");
+    result.unwrap();
     let answers: Vec<serde_json::Value> = String::from_utf8(output)
         .unwrap()
         .lines()
@@ -405,6 +423,27 @@ async fn agent(target: Target) {
     let last = answers.last().unwrap()["result"]["content"][0]["text"].as_str();
     assert!(last.unwrap().contains(r#"[["2"]]"#), "{last:?}");
     db.query(&format!("DROP TABLE {name}"), 1).await.unwrap();
+}
+
+/// Waits until the server runs `count` queries of the agent that sleep.
+async fn wait_for_sleep(db: &Connection, name: &str, count: &str) {
+    let sql = match db.dialect() {
+        Dialect::Postgres => format!(
+            "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' \
+             AND query LIKE '%pg_sleep(60) AS {name}%' AND pid <> pg_backend_pid()"
+        ),
+        _ => format!(
+            "SELECT count(*) FROM information_schema.processlist \
+             WHERE info LIKE '%sleep(60) AS {name}%' AND id <> connection_id()"
+        ),
+    };
+    while db.query(&sql, 1).await.unwrap().rows[0][0]
+        .display()
+        .as_deref()
+        != Some(count)
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn mysql_types(target: Target) {
@@ -451,6 +490,47 @@ async fn mysql_types(target: Target) {
     assert_eq!(rows[1][2], Value::Number("7".into()));
 }
 
+/// A statement of the user that calls a function must not lose its effects at the row limit.
+async fn functions_keep_their_effects(target: Target) {
+    let db = target.connect().await.unwrap();
+    let name = format!("effect_{}", Uuid::new_v4().simple());
+    for sql in [
+        format!("CREATE TABLE {name} (id INT)"),
+        format!(
+            "CREATE FUNCTION {name}_f(i INT) RETURNS TEXT LANGUAGE sql VOLATILE \
+             AS 'INSERT INTO {name} VALUES (i); SELECT repeat(''x'', 100)'"
+        ),
+    ] {
+        db.query(&sql, 1).await.unwrap();
+    }
+    let call = format!("SELECT {name}_f(i) FROM generate_series(1, 20000) i");
+    let result = db.query(&call, 5).await.unwrap();
+    assert_eq!((result.rows.len(), result.truncated), (5, true));
+    let count = db.query(&format!("SELECT count(*) FROM {name}"), 1).await;
+    assert_eq!(count.unwrap().rows[0][0].display().unwrap(), "20000");
+    db.query(&format!("DROP FUNCTION {name}_f(INT)"), 1)
+        .await
+        .unwrap();
+    db.query(&format!("DROP TABLE {name}"), 1).await.unwrap();
+}
+
+/// The server says if a transaction is open, so each way to open one counts.
+async fn follows_open_transactions(target: Target, open: &[&str], close: &str) {
+    let db = target.connect().await.unwrap();
+    let name = format!("open_{}", Uuid::new_v4().simple());
+    let run = async |sql: &str| {
+        db.query(sql, 1).await.unwrap();
+        db.in_transaction()
+    };
+    assert!(!run(&format!("CREATE TABLE {name} (id INT)")).await);
+    for sql in open {
+        run(sql).await;
+    }
+    assert!(run(&format!("INSERT INTO {name} VALUES (1)")).await);
+    assert!(!run(close).await);
+    db.query(&format!("DROP TABLE {name}"), 1).await.unwrap();
+}
+
 async fn tls_modes(mut target: Target) {
     let database = target.connect().await.unwrap();
     let dialect = database.dialect();
@@ -481,7 +561,9 @@ async fn sqlite() {
     };
     contract(target.clone()).await;
     one_statement_for_each_request(target.clone()).await;
-    keys_and_pages(target).await;
+    keys_and_pages(target.clone()).await;
+    follows_open_transactions(target.clone(), &["SAVEPOINT a"], "RELEASE a").await;
+    follows_open_transactions(target, &["BEGIN"], "ROLLBACK").await;
 }
 
 #[tokio::test]
@@ -500,6 +582,8 @@ async fn postgres() {
         contract(target.clone()).await;
         one_statement_for_each_request(target.clone()).await;
         postgres_read_only(target.clone()).await;
+        functions_keep_their_effects(target.clone()).await;
+        follows_open_transactions(target.clone(), &["BEGIN"], "COMMIT").await;
         keys_and_pages(target.clone()).await;
         opens_again(target).await;
     }
@@ -517,6 +601,8 @@ async fn mysql() {
     if let Some(target) = Target::from_env("TABLERO_TEST_MYSQL") {
         contract(target.clone()).await;
         mysql_types(target.clone()).await;
+        follows_open_transactions(target.clone(), &["SET autocommit = 0"], "COMMIT").await;
+        follows_open_transactions(target.clone(), &["START TRANSACTION"], "ROLLBACK").await;
         one_statement_for_each_request(target.clone()).await;
         keys_and_pages(target.clone()).await;
         opens_again(target).await;
@@ -535,6 +621,8 @@ async fn mariadb() {
     if let Some(target) = Target::from_env("TABLERO_TEST_MARIADB") {
         contract(target.clone()).await;
         mysql_types(target.clone()).await;
+        follows_open_transactions(target.clone(), &["SET autocommit = 0"], "COMMIT").await;
+        follows_open_transactions(target.clone(), &["START TRANSACTION"], "ROLLBACK").await;
         one_statement_for_each_request(target.clone()).await;
         keys_and_pages(target.clone()).await;
         opens_again(target).await;
