@@ -98,14 +98,23 @@ pub fn confirm_sql(
 pub struct Unsaved {
     pub changes: usize,
     pub transactions: usize,
+    /// The queries that run now.
+    pub running: usize,
 }
 
 impl Unsaved {
     pub fn is_empty(self) -> bool {
-        self.changes == 0 && self.transactions == 0
+        self.changes == 0 && self.transactions == 0 && self.running == 0
     }
 
     fn question(self) -> (String, &'static str, &'static str) {
+        if self.changes == 0 && self.running > 0 {
+            return (
+                "Stop the query that runs?".into(),
+                "Its next statements will not run. An open transaction will roll back.",
+                "Stop",
+            );
+        }
         if self.changes == 0 {
             return (
                 "Roll back the open transaction?".into(),
@@ -113,7 +122,9 @@ impl Unsaved {
                 "Roll back",
             );
         }
-        let text = if self.transactions == 0 {
+        let text = if self.running > 0 {
+            "The changes are not in the database yet. A query that runs will also stop."
+        } else if self.transactions == 0 {
             "The changes are not in the database yet."
         } else {
             "The changes are not in the database yet. An open transaction will also roll back."

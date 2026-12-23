@@ -3,8 +3,8 @@
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, SharedString, TestAppContext,
-    VisualTestContext, Window, WindowOptions,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, Focusable as _, SharedString,
+    TestAppContext, VisualTestContext, Window, WindowOptions,
     test::{TestQueryExt as _, TestWindowExt as _},
 };
 use tablero_core::{
@@ -347,7 +347,12 @@ fn an_edit_keeps_line_breaks(cx: &mut TestAppContext) {
     app.keys("escape");
     assert_eq!(app.change_count(), 0);
 
-    app.keys("enter secondary-end");
+    // The key for the end of the text is different on macOS.
+    app.keys(if cfg!(target_os = "macos") {
+        "enter cmd-down"
+    } else {
+        "enter ctrl-end"
+    });
     app.type_text("c");
     assert_eq!(app.change_count(), 1);
     app.focus_table();
@@ -677,9 +682,14 @@ fn a_stop_also_stops_the_next_statements(cx: &mut TestAppContext) {
          select count(*) from n; update people set name = 'x' where id = 1",
     );
     app.keys("secondary-shift-enter");
-    std::thread::sleep(Duration::from_millis(300));
-    app.click("cancel-query");
-    app.idle();
+    // A cancel before the statement starts has no effect, so try again.
+    let end = Instant::now() + Duration::from_secs(10);
+    while !app.workspace(|w, _, cx| w.active_query().unwrap().read(cx).is_idle()) {
+        assert!(Instant::now() < end, "the statement did not stop");
+        app.click("cancel-query");
+        std::thread::sleep(Duration::from_millis(20));
+        app.cx.run_until_parked();
+    }
     let summaries = app.summaries();
     assert!(summaries.len() == 1 && summaries[0].starts_with("Stopped"));
     assert_eq!(app.names(), ["Ana", "Luis", "Eva"]);
@@ -814,4 +824,103 @@ fn quick_reloads_show_the_rows_of_the_last_one(cx: &mut TestAppContext) {
         });
         assert_eq!((error, names), (None, vec!["Luis".to_string()]));
     }
+}
+
+#[gpui_kit::test]
+fn a_range_in_a_result_becomes_a_cell_again(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.query("select id, name from people order by id");
+    app.keys("secondary-enter");
+    app.idle();
+    app.workspace(|workspace, window, cx| {
+        let grid = workspace.active_query().unwrap().read(cx).grid().unwrap();
+        grid.update(cx, |grid, cx| grid.set_selected_cell(0, 1, cx));
+        let focus = grid.read(cx).focus_handle(cx);
+        focus.focus(window, cx);
+    });
+    app.keys("shift-down secondary-c");
+    let copied = |app: &mut Harness| app.cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied(&mut app).as_deref(), Some("1\tAna\n2\tLuis"));
+    app.keys("shift-up secondary-c");
+    assert_eq!(copied(&mut app).as_deref(), Some("Ana"));
+}
+
+#[gpui_kit::test]
+fn an_undo_after_another_table_restores_a_discard(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.open("people");
+    app.select(0, 1);
+    app.focus_table();
+    app.keys("backspace");
+    assert_eq!(app.change_count(), 1);
+    app.click("discard");
+    assert_eq!(app.change_count(), 0);
+    app.open("pets");
+    app.open("people");
+    app.focus_table();
+    app.keys("secondary-z");
+    assert_eq!(app.change_count(), 1);
+}
+
+#[gpui_kit::test]
+fn the_panel_does_not_write_to_another_new_row(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.open("people");
+    app.focus_table();
+    for name in ["first", "second"] {
+        app.keys("secondary-i");
+        app.type_text(name);
+        app.keys("enter");
+    }
+    app.select(3, 1);
+    app.focus_table();
+    app.keys("space");
+    assert!(app.has("Value"));
+    app.keys("backspace");
+    // The second row is now at the position of the first one, and the panel shows its value.
+    let text = app.workspace(|workspace, _, cx| {
+        let table = workspace.active_table().unwrap().read(cx);
+        (
+            table.panel_text(cx),
+            table.grid().read(cx).delegate().text(3, 1),
+        )
+    });
+    assert_eq!(text, (Some("second".into()), Some("second".into())));
+}
+
+#[gpui_kit::test]
+fn an_empty_query_with_a_transaction_stays(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.query("begin; update people set name = 'x' where id = 1");
+    app.keys("secondary-shift-enter");
+    app.idle();
+    app.keys("secondary-a backspace");
+    app.open("pets");
+    let (queries, open) = app.workspace(|workspace, _, cx| {
+        let open = workspace.has_open_transaction(cx);
+        (workspace.queries().len(), open)
+    });
+    assert_eq!((queries, open), (1, true));
+}
+
+#[gpui_kit::test]
+fn the_app_asks_before_it_stops_a_script(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.query(
+        "with recursive n(i) as (select 1 union all select i + 1 from n) select count(*) from n",
+    );
+    app.keys("secondary-enter secondary-shift-k");
+    assert!(app.has("Stop"));
+    app.click("ok");
+    app.wait("the list", |app, cx| app.read(cx).workspace().is_none());
+}
+
+#[gpui_kit::test]
+fn a_query_of_an_agent_always_asks_before_it_changes_data(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::Off, cx);
+    app.query("-- Agent: Clean up\nupdate people set name = 'x'");
+    app.keys("secondary-enter");
+    assert!(app.summaries().is_empty());
+    app.click("cancel");
+    assert_eq!(app.names(), ["Ana", "Luis", "Eva"]);
 }

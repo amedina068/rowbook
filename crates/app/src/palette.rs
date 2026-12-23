@@ -49,7 +49,7 @@ impl Choice {
     }
 }
 
-/// Each command of the menus is also here.
+/// The commands for the data. The commands for the window are only in the menus.
 fn commands(place: Place) -> Vec<Choice> {
     use Choice::Command;
     let mut commands = vec![Command("New query", IconName::SquarePen, || {

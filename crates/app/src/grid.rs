@@ -7,7 +7,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex,
     input::{Input, InputState},
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
-    table::{Column, ColumnSort, TableDelegate, TableSelection, TableState},
+    table::{Column, ColumnSort, TableDelegate, TableEvent, TableSelection, TableState},
     tooltip::Tooltip,
     v_flex,
 };
@@ -69,6 +69,8 @@ pub struct GridDelegate {
     pub status: &'static str,
     /// The columns that contain a foreign key.
     pub links: Vec<bool>,
+    /// The row and the column of the last selected cell. A range of rows starts here.
+    anchor: (usize, usize),
 }
 
 enum Shown {
@@ -441,33 +443,69 @@ pub fn selected_rows(grid: &TableState<GridDelegate>, cx: &App) -> Vec<usize> {
     }
 }
 
-/// Selects all rows between two rows. The first one stays the start of the range.
-pub fn select_range(
-    grid: &mut TableState<GridDelegate>,
-    from: usize,
-    to: usize,
-    cx: &mut Context<TableState<GridDelegate>>,
-) {
-    if from <= to {
-        grid.set_selected_rows(from..=to, cx);
-    } else {
-        grid.set_selected_rows((to..=from).rev(), cx);
-    }
-    grid.scroll_to_row(to, cx);
+/// Makes a grid that selects cells, and rows with Shift. Tables and results use the same grid.
+pub fn new_grid<T: 'static>(
+    delegate: GridDelegate,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) -> Entity<TableState<GridDelegate>> {
+    cx.new(|cx| {
+        TableState::new(delegate, window, cx)
+            .cell_selectable(true)
+            .row_header(false)
+            .col_selectable(false)
+            .loop_selection(false)
+            .multiple(true)
+    })
 }
 
-/// The end of the range after Shift and an arrow key.
-pub fn next_range_end(grid: &TableState<GridDelegate>, down: bool) -> Option<usize> {
-    let row = match grid.selection() {
-        TableSelection::Cell(row, _) | TableSelection::Row(row) => row,
-        _ => return None,
+/// Keeps the last selected cell as the start of a range. Each owner of a grid calls this for its
+/// events.
+pub fn track_selection(grid: &Entity<TableState<GridDelegate>>, event: &TableEvent, cx: &mut App) {
+    grid.update(cx, |grid, cx| match event {
+        TableEvent::SelectCell(row, column) => grid.delegate_mut().anchor = (*row, *column),
+        // One row is not a range. A cell lets the arrow keys go to each column.
+        TableEvent::SelectRow(row) if grid.selected_row_count(cx) == 1 => {
+            let column = grid.delegate().anchor.1;
+            grid.set_selected_cell(*row, column, cx);
+        }
+        _ => {}
+    });
+}
+
+/// Selects all rows from the last selected cell to `row`.
+pub fn select_to(
+    grid: &mut TableState<GridDelegate>,
+    row: usize,
+    cx: &mut Context<TableState<GridDelegate>>,
+) {
+    let from = grid.delegate().anchor.0;
+    if from <= row {
+        grid.set_selected_rows(from..=row, cx);
+    } else {
+        grid.set_selected_rows((row..=from).rev(), cx);
+    }
+    grid.scroll_to_row(row, cx);
+}
+
+/// Moves the end of the range after Shift and an arrow key.
+pub fn move_range(
+    grid: &mut TableState<GridDelegate>,
+    down: bool,
+    cx: &mut Context<TableState<GridDelegate>>,
+) {
+    let (TableSelection::Cell(row, _) | TableSelection::Row(row)) = grid.selection() else {
+        return;
     };
-    let last = grid.delegate().row_total().checked_sub(1)?;
-    Some(if down {
+    let Some(last) = grid.delegate().row_total().checked_sub(1) else {
+        return;
+    };
+    let row = if down {
         (row + 1).min(last)
     } else {
         row.saturating_sub(1)
-    })
+    };
+    select_to(grid, row, cx);
 }
 
 /// Copies the selected cell as text, or the selected rows. The rows contain the staged changes.

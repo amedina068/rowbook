@@ -74,11 +74,12 @@ impl ChangeSet {
         self.state == State::default()
     }
 
-    /// The number of rows that the commit changes.
+    /// The number of rows that the commit deletes.
     pub fn delete_count(&self) -> usize {
         self.state.deletes.len()
     }
 
+    /// The number of rows that the commit changes.
     pub fn len(&self) -> usize {
         let updates = self.state.updates.keys();
         updates
@@ -171,6 +172,10 @@ impl ChangeSet {
     /// Removes all changes in one step, so one undo restores them.
     pub fn discard(&mut self) {
         self.change(|state| *state = State::default());
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
     }
 
     pub fn undo(&mut self) -> bool {

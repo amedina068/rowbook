@@ -5,7 +5,8 @@
 //!   this setting again, so the user can stop the access immediately.
 //! - Each session is read-only on the server, also if the app can write with the same connection.
 //! - An agent cannot write. It can only add a query to the list of the user, and the user decides.
-//! - No answer contains a password, a host, or a user name from the settings.
+//! - Tablero adds no password, host, or user name from the settings to an answer. SQL such as
+//!   `SELECT current_user` can still ask the server for them.
 //!
 //! The server obeys the MCP revision 2026-07-28, which has no handshake, and the older revisions
 //! that start with `initialize`.
@@ -36,6 +37,7 @@ const MAX_ANSWER_CHARS: usize = 100_000;
 const MAX_TABLES: usize = 500;
 const MAX_SUGGESTION_CHARS: usize = 100_000;
 const MAX_SPACE: usize = 100;
+const MAX_LINES: usize = 4;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 const INSTRUCTIONS: &str = "Tablero gives read-only access to the databases that the user shared. \
@@ -106,8 +108,29 @@ fn text(error: Error) -> String {
         Error::Open(_) => "Tablero cannot open this connection. Ask the user to open it in \
                            Tablero, which shows the reason."
             .into(),
-        error => error.to_string(),
+        error => without_accounts(&error.to_string()),
     }
+}
+
+/// MySQL puts the user and the address in some errors, for example `'app'@'10.0.0.5'`.
+fn without_accounts(error: &str) -> String {
+    let parts: Vec<&str> = error.split("'@'").collect();
+    let last = parts.len() - 1;
+    let clean = parts.iter().enumerate().map(|(index, part)| {
+        let from = if index == 0 {
+            0
+        } else {
+            part.find('\'').map_or(part.len(), |quote| quote + 1)
+        };
+        let rest = &part[from..];
+        let to = if index == last {
+            rest.len()
+        } else {
+            rest.rfind('\'').unwrap_or(0)
+        };
+        &rest[..to]
+    });
+    clean.collect::<Vec<_>>().join("(hidden)")
 }
 
 /// The name that an agent sees. `title` can be the host.
@@ -508,7 +531,7 @@ impl Server {
         // A large space can move a statement out of the view of the user.
         if sql
             .split(|c: char| !c.is_whitespace())
-            .any(|space| space.len() > MAX_SPACE)
+            .any(|space| space.len() > MAX_SPACE || space.matches('\n').count() > MAX_LINES)
         {
             return Err("Remove the long spaces and the empty lines from the SQL.".into());
         }
@@ -534,10 +557,11 @@ impl Server {
     }
 }
 
-/// Control characters, and the characters that change the direction of a text.
+/// Control characters, characters that change the direction of a text, and characters that look
+/// like a space but are not one.
 fn is_misleading(c: char) -> bool {
     (c.is_control() && !matches!(c, '\n' | '\t'))
-        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+        || matches!(c, '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
 /// Each value is a text or null, so a large number does not change.
@@ -888,6 +912,13 @@ mod tests {
         let count = json!({ "connection": "Shop", "sql": "select count(*) from people" });
         assert!(client.call("run_query", count).await.0.contains("\"3\""));
         drop(client.folder);
+    }
+
+    #[test]
+    fn an_error_does_not_show_the_account() {
+        let clean = without_accounts("denied to user 'app'@'10.0.0.5' for table 'user'");
+        assert_eq!(clean, "denied to user (hidden) for table 'user'");
+        assert_eq!(without_accounts("no 'such' table"), "no 'such' table");
     }
 
     #[tokio::test]

@@ -1,6 +1,10 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use async_trait::async_trait;
 use mysql_async::{
-    Conn, DriverError, Opts, OptsBuilder, SslOpts, consts::ColumnType, prelude::Queryable,
+    Conn, DriverError, Opts, OptsBuilder, SslOpts,
+    consts::{ColumnType, StatusFlags},
+    prelude::Queryable,
 };
 use tokio::sync::Mutex;
 
@@ -14,6 +18,7 @@ pub struct MySql {
     connection: Mutex<Conn>,
     connection_id: u32,
     options: Opts,
+    in_transaction: AtomicBool,
     _endpoint: Endpoint,
 }
 
@@ -67,6 +72,7 @@ impl MySql {
             connection_id: connection.id(),
             connection: Mutex::new(connection),
             options,
+            in_transaction: AtomicBool::new(false),
             _endpoint: endpoint,
         })
     }
@@ -264,7 +270,14 @@ impl Driver for MySql {
         let mut connection = self.connection.lock().await;
         check_single(&mut connection, sql).await?;
         let stop = async || _ = self.cancel().await;
-        run(&mut connection, sql, max_rows, stop_early.then_some(stop)).await
+        let result = run(&mut connection, sql, max_rows, stop_early.then_some(stop)).await;
+        // With `autocommit = 0`, each change opens a transaction.
+        if let Some(packet) = connection.last_ok_packet() {
+            let flags = packet.status_flags();
+            let open = flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS);
+            self.in_transaction.store(open, Ordering::SeqCst);
+        }
+        result
     }
 
     async fn commit(&self, statements: &[String]) -> Result<()> {
@@ -293,6 +306,10 @@ impl Driver for MySql {
             Err(Error::ConnectionLost) => Err(Error::UnknownCommit),
             result => result,
         }
+    }
+
+    fn in_transaction(&self) -> Option<bool> {
+        Some(self.in_transaction.load(Ordering::SeqCst))
     }
 
     async fn cancel(&self) -> Result<()> {

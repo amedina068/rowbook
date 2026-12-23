@@ -52,7 +52,7 @@ Tablero signs in to SSH with your keys, not with a password. If the server is ne
 
 For a different agent, configure the program `/Applications/Tablero.app/Contents/MacOS/tablero` with the argument `mcp`.
 
-The agent can list the tables, describe a table, and run one read-only statement at a time. It cannot change data. It can suggest a query, which appears in your list with the title "Agent: …". The query runs only if you run it.
+The agent can list the tables, describe a table, and run one read-only statement at a time. It cannot change data. It can suggest a query, which appears in your list with the title "Agent: …". The query runs only if you run it, and Tablero always asks before it changes data.
 
 CAUTION: The agent sends the rows that it reads to its own service. Do not share a database with private data if you do not trust this service.
 

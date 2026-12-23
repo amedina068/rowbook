@@ -28,6 +28,9 @@ use crate::{
 pub struct Session {
     pub config: ConnectionConfig,
     pub browse: Arc<Connection>,
+    /// The load of one table holds this. A table can then stop its own load, and not the load of
+    /// another table.
+    pub turn: Arc<tokio::sync::Mutex<()>>,
     pub version: String,
     password: Option<String>,
 }
@@ -39,6 +42,7 @@ impl Session {
         Ok(Self {
             config,
             browse,
+            turn: Arc::default(),
             version,
             password,
         })
