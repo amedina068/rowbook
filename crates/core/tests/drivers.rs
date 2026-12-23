@@ -10,6 +10,7 @@ use rowbook_core::{
     NewValue, ObjectKind, SafeMode, Sort, SshConfig, TableQuery, TableRef, TlsMode, Uuid, Value,
     connect,
     export::{FileFormat, FileWriter, Progress},
+    import::{CsvImport, SqlImport},
     mcp::Server,
 };
 
@@ -399,6 +400,145 @@ async fn exports(target: Target) {
     run(format!("DROP TABLE {name}")).await;
 }
 
+/// A CSV file goes to a table completely or not at all.
+async fn imports_csv(target: Target) {
+    let db = target.connect().await.unwrap();
+    let dialect = db.dialect();
+    let name = format!("import_{}", Uuid::new_v4().simple());
+    let (id, blob) = match dialect {
+        Dialect::Postgres => ("INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY", "BYTEA"),
+        Dialect::MySql => ("INT AUTO_INCREMENT PRIMARY KEY", "BLOB"),
+        Dialect::Sqlite => ("INTEGER PRIMARY KEY", "BLOB"),
+    };
+    let run = async |sql: String| db.query(&sql, 9999).await.unwrap();
+    run(format!(
+        "CREATE TABLE {name} (id {id}, note VARCHAR(99) NOT NULL, age INT,
+        state VARCHAR(9) NOT NULL DEFAULT 'new', data {blob}, UNIQUE (note))"
+    ))
+    .await;
+    let objects = db.objects().await.unwrap();
+    let object = objects.iter().find(|object| object.table.name == name);
+    let table = object.unwrap().table.clone();
+    let columns = db.columns(&table).await.unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("rows.csv");
+    let read = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        CsvImport::read(&path, table.clone(), &columns).unwrap()
+    };
+    let select = format!("SELECT id, note, age, state, data FROM {name} ORDER BY id");
+
+    let import = read(
+        "\u{feff}ID;Note;age;state;data;extra\r\n\
+         1;\"it's; \\ \"\"x\"\"\n\";;;0x00ff;z\r\n\
+         2;b;5;old;;z\r\n",
+    );
+    assert_eq!((import.rows, import.ignored.len()), (2, 1));
+    let progress = Progress::default();
+    assert_eq!(db.import_csv(&import, &progress).await.unwrap(), 2);
+    let rows = run(select.clone()).await.rows;
+    let shown: Vec<Vec<_>> = rows
+        .iter()
+        .map(|row| row.iter().map(Value::display).collect())
+        .collect();
+    let some = |text: &str| Some(text.to_string());
+    assert_eq!(shown[0][1], some("it's; \\ \"x\"\n"));
+    assert_eq!(shown[0][2..4], [None, some("new")]);
+    assert!(
+        shown[0][4].as_ref().unwrap().ends_with("x00ff"),
+        "{shown:?}"
+    );
+    assert_eq!(shown[1][1..], [some("b"), some("5"), some("old"), None]);
+
+    // The last row has a fault after more than one batch, so no row stays. The first two rows came
+    // with their own numbers, so the new ones must have theirs also.
+    let mut text = String::from("id,note,age\n");
+    for n in 0..1200 {
+        text.push_str(&format!("{},n{n},{n}\n", n + 10));
+    }
+    let good = read(&text);
+    let bad = read(&(text + "9999,n7,1\n"));
+    let error = db.import_csv(&bad, &Progress::default()).await;
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("Lines 1002 to 1202"), "{error}");
+    assert!(error.contains("did not change"), "{error}");
+    assert_eq!(run(select.clone()).await.rows, rows);
+    let stopped = Progress::default();
+    stopped.stop();
+    let result = db.import_csv(&good, &stopped).await;
+    assert!(matches!(result, Err(Error::Stopped)), "{result:?}");
+    assert_eq!(run(select.clone()).await.rows, rows);
+    db.import_csv(&good, &Progress::default()).await.unwrap();
+    assert_eq!(run(select).await.rows.len(), 1202);
+    run(format!("DROP TABLE {name}")).await;
+}
+
+/// The statements of a file, with a fault and without one.
+async fn imports_sql(target: Target) {
+    let db = target.connect().await.unwrap();
+    let dialect = db.dialect();
+    let name = format!("script_{}", Uuid::new_v4().simple());
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("dump.sql");
+    // The settings of a file must not change the session of the other checks.
+    let import = async |text: String| {
+        std::fs::write(&path, text).unwrap();
+        let import = SqlImport::read(&path, dialect).unwrap();
+        let session = target.connect().await.unwrap();
+        session.import_sql(&import, &Progress::default()).await
+    };
+    let exists = async || {
+        let objects = db.objects().await.unwrap();
+        objects.iter().any(|object| object.table.name == name)
+    };
+    let create = format!("-- a; b\nCREATE TABLE {name} (id INT, note VARCHAR(20));\n");
+    let error = import(format!(
+        "{create}\nINSERT INTO {name} VALUES (1, 'x', 3);\n"
+    ))
+    .await;
+    let error = error.unwrap_err().to_string();
+    assert!(error.starts_with("Line 4: "), "{error}");
+    // MySQL cannot undo CREATE TABLE.
+    let is_mysql = dialect == Dialect::MySql;
+    assert_eq!(exists().await, is_mysql, "{error}");
+    assert_eq!(error.contains("can be in the database"), is_mysql);
+    assert_eq!(error.contains("did not change"), !is_mysql);
+    if is_mysql {
+        db.query(&format!("DROP TABLE {name}"), 1).await.unwrap();
+    }
+
+    let body = match dialect {
+        Dialect::Postgres => format!(
+            "\\restrict abc\nCOPY {name} (id, note) FROM stdin;\n1\ta;b'\n2\t\\N\n\\.\n
+            CREATE FUNCTION {name}_f() RETURNS INT AS $$ BEGIN RETURN 1; END $$ LANGUAGE plpgsql;
+            DROP FUNCTION {name}_f();\n\\unrestrict abc\n"
+        ),
+        Dialect::MySql => format!(
+            "/*!40101 SET NAMES utf8mb4 */;\n\
+             INSERT INTO {name} VALUES (1, 'a;b\\''), (2, NULL);\n\
+             DELIMITER ;;\n\
+             CREATE TRIGGER {name}_t BEFORE INSERT ON {name} FOR EACH ROW \
+             BEGIN SET @a = 1; SET @b = 2; END ;;\n\
+             DELIMITER ;\n"
+        ),
+        Dialect::Sqlite => format!(
+            "INSERT INTO {name} VALUES (1, 'a;b'''), (2, NULL);
+            CREATE TRIGGER {name}_t AFTER INSERT ON {name} BEGIN SELECT 1; SELECT 2; END;\n"
+        ),
+    };
+    import(create + &body).await.unwrap();
+    let select = format!("SELECT note FROM {name} ORDER BY id");
+    let rows = db.query(&select, 9).await.unwrap().rows;
+    assert_eq!(rows, [[Value::Text("a;b'".into())], [Value::Null]]);
+
+    // A transaction without COMMIT must not look like a success.
+    let open = format!("BEGIN; DELETE FROM {name};");
+    let error = import(open).await.unwrap_err().to_string();
+    assert!(error.contains("does not commit"), "{error}");
+    assert_eq!(db.query(&select, 9).await.unwrap().rows.len(), 2);
+    db.query(&format!("DROP TABLE {name}"), 1).await.unwrap();
+}
+
 /// The server closes the session. The next read opens a new one, and a save does too.
 async fn opens_again(target: Target) {
     let db = target.connect().await.unwrap();
@@ -748,6 +888,8 @@ async fn sqlite() {
     one_statement_for_each_request(target.clone()).await;
     keys_and_pages(target.clone()).await;
     exports(target.clone()).await;
+    imports_csv(target.clone()).await;
+    imports_sql(target.clone()).await;
     follows_open_transactions(target.clone(), &["SAVEPOINT a"], "RELEASE a").await;
     follows_open_transactions(target, &["BEGIN"], "ROLLBACK").await;
 }
@@ -774,6 +916,8 @@ async fn postgres() {
         follows_open_transactions(target.clone(), &["BEGIN"], "COMMIT").await;
         keys_and_pages(target.clone()).await;
         exports(target.clone()).await;
+        imports_csv(target.clone()).await;
+        imports_sql(target.clone()).await;
         opens_again(target).await;
     }
 }
@@ -796,6 +940,8 @@ async fn mysql() {
         one_statement_for_each_request(target.clone()).await;
         keys_and_pages(target.clone()).await;
         exports(target.clone()).await;
+        imports_csv(target.clone()).await;
+        imports_sql(target.clone()).await;
         opens_again(target).await;
     }
 }
@@ -818,6 +964,8 @@ async fn mariadb() {
         one_statement_for_each_request(target.clone()).await;
         keys_and_pages(target.clone()).await;
         exports(target.clone()).await;
+        imports_csv(target.clone()).await;
+        imports_sql(target.clone()).await;
         opens_again(target).await;
     }
 }

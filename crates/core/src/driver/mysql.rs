@@ -317,6 +317,12 @@ impl Driver for MySql {
         result
     }
 
+    async fn run(&self, sql: &str) -> Result<u64> {
+        let mut connection = self.connection.lock().await;
+        connection.query_drop(sql).await?;
+        Ok(connection.get_warnings().into())
+    }
+
     async fn export(&self, sql: &str, mut out: FileWriter) -> Result<u64> {
         let mut connection = self.connection.lock().await;
         check_single(&mut connection, sql).await?;

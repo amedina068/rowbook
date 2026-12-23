@@ -89,6 +89,15 @@ On Linux, use `Ctrl` where this file says `⌘`. The demo database is a shop wit
 3. Run `CREATE USER x IDENTIFIED BY 'y'`. This statement does not appear in the history.
 4. Press `⌘P` and select **Clear the query history…**. After you confirm, the history is empty.
 
+## F-08e Import a file
+
+1. Open `orders`. Select **More** (`…`), then **Import CSV…**. Select a file that has the column names in its first line. The app shows the number of rows and asks before it adds them.
+2. Import a file with a wrong value in its last row. The message has the number of the line. The table has no new rows.
+3. Import a file with a column that is not in the table. The question has the name of that column, because the app skips it.
+4. Press `⌘P` and select **Import a SQL file…**. Select a file from `pg_dump`, `mysqldump`, or `sqlite3 .dump`. The question shows the first statements. After the import, the new tables are in the list.
+5. Start a long import and close the window. The app asks before it stops the import.
+6. Use a read-only connection. The app refuses the import and gives the cause.
+
 ## F-09 Queries
 
 1. Press `⌘T`. Type `select * from ord`. The app suggests table names.
