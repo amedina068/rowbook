@@ -1,0 +1,91 @@
+# Plan
+
+## Goal
+
+Tablero is an open source, native database client for macOS. The experience of the user has priority over the number of features. If a feature makes a common task slower or less clear, Tablero does not include it.
+
+## Principles
+
+[Tables](https://github.com/taylorotwell/tables), the spreadsheet app of Taylor Otwell, is the model for these principles. Its repository has no license, so Tablero uses only the ideas, not the code.
+
+1. **One list and one item.** The sidebar shows queries and tables. The rest of the window shows the item that is open.
+2. **Nothing to save by hand, except data.** The app keeps queries and state. Only a change to the database needs a decision.
+3. **A control appears when it is useful.** For example, Save appears with the first change.
+4. **The files belong to the user.** A query is a `.sql` file.
+5. **Finish the basics before new features.** A new feature must replace a step, not add one.
+
+## What TablePlus does well
+
+The source is the public site and the public documentation of TablePlus, read in December 2026. Tablero uses no code, text, or image from TablePlus.
+
+| Idea | Decision |
+|---|---|
+| It opens fast and has a native look | Keep |
+| A change in the grid stays local until `⌘S` | Keep, and always show the SQL first |
+| `⌘P` opens anything | Keep |
+| Tabs, and a preview tab for one click | Remove. The sidebar is the list of open items. |
+| Pages of 300 rows | Replace with continuous scroll |
+| Safe modes for each connection, with six levels | Reduce to three: off, ask, read-only |
+| The free version has a limit for tabs and filters | No limits |
+| About 25 databases | Start with four, and do them well |
+| Metrics, plugins, AI, diagrams | Not in the first versions |
+
+## Similar open source projects
+
+These projects exist. A contribution to one of them is an alternative to this project.
+
+| Project | Technology | License |
+|---|---|---|
+| [TablePro](https://github.com/TableProApp/TablePro) | Swift | AGPL-3.0 |
+| [dbdelve](https://github.com/ShayanAbbas1/dbdelve) | Rust, GPUI | GPL-3.0 |
+| [DBFlux](https://github.com/0xerwin1/dbflux) | Rust, GPUI | Apache-2.0 |
+| [Rustable](https://github.com/RustableApp/Rustable) | Rust, egui | MIT |
+
+Tablero is different in its focus: a small surface, safe defaults, and a permissive license.
+
+## Architecture
+
+```
+crates/core   No UI. Drivers, SQL generation, staged changes, connections, keychain.
+crates/app    GPUI interface. It contains no SQL.
+```
+
+- **GPUI with gpui-kit** draws with Metal on macOS. It gives a virtual table, a code editor, and accessibility.
+- **Text protocol.** The drivers read all values as text from the server. As a result, a new or unusual type always shows correctly.
+- **Two sessions for each connection.** One session reads the tables and saves changes. The other session runs the SQL of the editor. A slow query does not block the tables.
+- **Staged changes** use the primary key. A table without a primary key is read-only.
+- **SSH** uses the `ssh` program of the system, so keys, agents, and `~/.ssh/config` work.
+
+## Version 0.1: read and edit
+
+- [x] Drivers for PostgreSQL, MySQL, MariaDB, and SQLite, with tests against real servers
+- [x] Connections, keychain, TLS, SSH
+- [x] Table list, continuous scroll, filters, sorting
+- [x] Queries that save themselves
+- [x] Staged changes with undo, review, and one transaction
+- [x] SQL editor with suggestions, more than one result, and cancel
+- [x] Command palette, light and dark
+- [ ] First run on a real Mac: menus, keychain, window buttons, scroll, fonts
+- [ ] SSH tunnel test against a real server
+
+## Version 0.2: daily use
+
+- [ ] Open the last table or query after a restart
+- [ ] Panel for the full value of one cell: long text and JSON
+- [ ] Copy rows as CSV, JSON, and SQL. Export a result.
+- [ ] Go to the row of a foreign key
+- [ ] Switch the database or the schema without a new connection
+- [ ] Color for a connection, for example red for production
+- [ ] MCP server, so an agent can read the database. A write must still need the approval of the user.
+
+## Version 0.3: distribution
+
+- [ ] Signature and notarization. This needs an Apple Developer account.
+- [ ] Universal binary, DMG, and Homebrew
+- [ ] Updates in the app
+
+## Later
+
+- [ ] Table structure: view first, then edit
+- [ ] Import CSV
+- [ ] More databases: DuckDB, Redis, SQL Server

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Lint and database tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev libxcb1-dev
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: |
+          eval "$(scripts/test-databases.sh)"
+          cargo test --workspace --locked
+
+  macos:
+    name: macOS app
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+        env:
+          TABLERO_TEST_KEYCHAIN: 1
+      - run: scripts/bundle-macos.sh
+      # `ditto` keeps the permissions and the signature.
+      - run: ditto -c -k --keepParent dist/Tablero.app dist/Tablero.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Tablero-macos-arm64
+          path: dist/Tablero.zip

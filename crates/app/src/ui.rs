@@ -1,0 +1,53 @@
+//! The parts that all screens use.
+
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _, TitleBar, h_flex};
+use gpui_kit::*;
+
+/// The height of the bars at the top. The window buttons of macOS are in the center of this height.
+pub const BAR_HEIGHT: Pixels = px(48.);
+
+/// The bar at the top of the content: what is open on the left, and what the user can do on the
+/// right. It also moves the window.
+pub fn content_bar(
+    title: impl Into<SharedString>,
+    details: impl IntoElement,
+    actions: impl IntoElement,
+    cx: &App,
+) -> Stateful<Div> {
+    let theme = cx.theme();
+    let title: SharedString = title.into();
+    // Two title bars are in one window, so each one needs a different parent.
+    div().id("content-bar").flex_shrink_0().child(
+        TitleBar::new()
+            .h(BAR_HEIGHT)
+            .pl_4()
+            .bg(theme.background)
+            .border_color(theme.border.opacity(0.6))
+            .child(
+                h_flex()
+                    .size_full()
+                    .gap_3()
+                    .pr_3()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_semibold()
+                            .child(title),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .flex_shrink_0()
+                            .gap_2()
+                            .whitespace_nowrap()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(details),
+                    )
+                    .child(h_flex().flex_shrink_0().gap_1().child(actions)),
+            ),
+    )
+}
