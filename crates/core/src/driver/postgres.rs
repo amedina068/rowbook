@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     ColumnInfo, ConnectionConfig, Databases, DbObject, Dialect, Error, ForeignKey, IndexInfo,
-    ObjectKind, Result, ResultSet, SafeMode, TableRef, TlsMode, Value, tls,
+    ObjectKind, Result, ResultSet, SafeMode, TableRef, TlsMode, Value, export::FileWriter, tls,
 };
 
 pub struct Postgres {
@@ -169,6 +169,43 @@ async fn check_single(client: &Client, sql: &str) -> Result<()> {
 }
 
 impl Postgres {
+    async fn write_rows(&self, client: &Client, sql: &str, mut out: FileWriter) -> Result<u64> {
+        check_single(client, sql).await?;
+        let stream = client.simple_query_raw(sql).await?;
+        pin_mut!(stream);
+        let mut problem = None;
+        while let Some(message) = stream.next().await {
+            let result = match message {
+                // The stop below causes this error.
+                Err(_) if problem.is_some() => break,
+                message => match message? {
+                    SimpleQueryMessage::RowDescription(columns) => {
+                        out.columns(columns.iter().map(|column| column.name().into()).collect())
+                    }
+                    SimpleQueryMessage::Row(row) if problem.is_none() => {
+                        let values: Vec<_> = (0..row.len())
+                            .map(|index| {
+                                row.get(index)
+                                    .map_or(Value::Null, |v| Value::Text(v.into()))
+                            })
+                            .collect();
+                        out.row(&values)
+                    }
+                    _ => Ok(()),
+                },
+            };
+            if let Err(error) = result {
+                problem = Some(error);
+                // The server would send all the other rows.
+                _ = self.cancel().await;
+            }
+        }
+        match problem {
+            Some(error) => Err(error),
+            None => out.finish(),
+        }
+    }
+
     /// Runs a query of Rowbook.
     async fn metadata(&self, sql: &str) -> Result<ResultSet> {
         let client = self.client.lock().await;
@@ -308,6 +345,18 @@ impl Driver for Postgres {
             run(&client, sql, max_rows, stop_early.then_some(stop)).await
         }
         .await;
+        if self.read_only {
+            client.batch_execute("ROLLBACK").await?;
+        }
+        result
+    }
+
+    async fn export(&self, sql: &str, out: FileWriter) -> Result<u64> {
+        let client = self.client.lock().await;
+        if self.read_only {
+            client.batch_execute("BEGIN TRANSACTION READ ONLY").await?;
+        }
+        let result = self.write_rows(&client, sql, out).await;
         if self.read_only {
             client.batch_execute("ROLLBACK").await?;
         }

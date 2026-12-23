@@ -26,7 +26,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rowbook_core::{
     ChangeSet, ColumnInfo, Connection, DbObject, Error, Filter, FilterOp, ForeignKey, NewValue,
-    ObjectKind, ResultSet, SafeMode, Sort, TableQuery, TableRef, Value,
+    ObjectKind, ResultSet, SafeMode, Sort, TableQuery, TableRef, Value, export::FileFormat,
 };
 
 use filters::{FilterRow, Target};
@@ -44,6 +44,7 @@ use crate::{
     runtime,
     ui::{bar_title, content_bar, short_text},
     welcome::Session,
+    workspace::{Export, Source, StartExport},
 };
 
 /// The number of rows that one scroll to the end adds.
@@ -68,6 +69,8 @@ pub struct OpenRow {
 }
 
 impl EventEmitter<OpenRow> for TableTab {}
+
+impl EventEmitter<StartExport> for TableTab {}
 
 /// Tells if one read of rows waits, runs, or must not start.
 #[derive(Default)]
@@ -749,6 +752,37 @@ impl TableTab {
         }
     }
 
+    /// Exports all the rows that match the filters, in the order of the grid.
+    fn export(&mut self, format: FileFormat, window: &mut Window, cx: &mut Context<Self>) {
+        let has_changes = self.change_count(cx) > 0;
+        let grid = self.grid.read(cx).delegate();
+        if grid.info.is_empty() {
+            return window.push_notification("Wait until the table shows its rows.", cx);
+        }
+        let mut columns = grid.info.clone();
+        if matches!(format, FileFormat::Sql(..)) {
+            // The database calculates these values, and it refuses them in an INSERT.
+            columns.retain(|column| !column.generated);
+        }
+        let query = TableQuery {
+            // The largest number that all databases accept.
+            limit: i64::MAX as usize,
+            ..self.query.clone()
+        };
+        // The export has its own session, so the user can continue to work with the table.
+        let connection = self.session.separate();
+        match query.select(connection.dialect(), &columns) {
+            Ok(sql) => cx.emit(StartExport::new(Export {
+                name: self.object.table.name.clone(),
+                format,
+                numeric: columns.iter().map(ColumnInfo::is_numeric).collect(),
+                source: Source::Query(connection, sql),
+                has_changes,
+            })),
+            Err(error) => window.push_notification(error.to_string(), cx),
+        }
+    }
+
     fn move_range(&mut self, down: bool, cx: &mut Context<Self>) {
         self.grid.update(cx, |grid, cx| move_range(grid, down, cx));
     }
@@ -1091,7 +1125,20 @@ impl TableTab {
             .when(read_only.is_none() && !is_structure, |this| this.child(add))
             .when(!is_structure, |this| this.child(filter))
             .child(structure)
-            .child(refresh);
+            .child(refresh)
+            .child(
+                Button::new("table-menu")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Ellipsis)
+                    .accessibility_label("More")
+                    .tooltip("More")
+                    .dropdown_menu_with_anchor(Anchor::TopRight, |menu, _, _| {
+                        menu.menu("Export as CSV…", Box::new(ExportCsv))
+                            .menu("Export as JSON…", Box::new(ExportJson))
+                            .menu("Export as SQL…", Box::new(ExportSql))
+                    }),
+            );
         content_bar(
             bar_title(self.object.table.name.clone()),
             details,
@@ -1176,6 +1223,16 @@ impl Render for TableTab {
             }))
             .on_action(cx.listener(|this, _: &CopyJson, window, cx| {
                 this.copy_as(CopyFormat::Json, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExportCsv, window, cx| {
+                this.export(FileFormat::Csv, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExportJson, window, cx| {
+                this.export(FileFormat::Json, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExportSql, window, cx| {
+                let (dialect, table) = (this.session.config.dialect, &this.object.table);
+                this.export(FileFormat::Sql(dialect, table.clone()), window, cx);
             }))
             .on_action(cx.listener(|this, _: &CopyInserts, window, cx| {
                 this.copy_as(CopyFormat::Inserts, window, cx);

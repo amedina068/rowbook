@@ -1214,3 +1214,56 @@ fn the_structure_takes_the_place_of_the_rows(cx: &mut TestAppContext) {
     app.keys("secondary-z");
     assert_eq!(app.change_count(), 0);
 }
+
+#[gpui_kit::test]
+fn an_export_writes_all_the_rows(cx: &mut TestAppContext) {
+    let mut app = Harness::new(SafeMode::ReadOnly, cx);
+    let folder = tempfile::tempdir().unwrap();
+    let export = |app: &mut Harness, command: &str, suggested: &str| {
+        let path = folder.path().join(suggested);
+        app.keys("secondary-p");
+        app.type_text(command);
+        app.keys("enter");
+        let mut name = String::new();
+        let asked = app.cx.did_prompt_for_new_path();
+        assert!(asked, "{command} did not ask for a file");
+        app.cx.simulate_new_path_selection(|_| Some(path.clone()));
+        app.wait("the file", |app, cx| {
+            let workspace = app.read(cx).workspace().unwrap().read(cx);
+            path.exists() && !workspace.works_with_a_file()
+        });
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(&path).unwrap();
+        file.read_to_string(&mut name).unwrap();
+        name
+    };
+    app.open("people");
+    let csv = export(&mut app, "export as csv", "people.csv");
+    assert_eq!(csv, "id,name,city\n1,Ana,Lima\n2,Luis,\n3,Eva,\"\"\n");
+    app.sort_by(1);
+    let sql = export(&mut app, "export as sql", "people.sql");
+    assert!(sql.starts_with("INSERT INTO \"people\" (\"id\", \"name\", \"city\") VALUES\n(1,"));
+
+    // The screen has only the first rows, but the file has all of them.
+    app.query(
+        "with recursive n as (select 1 as i union all select i + 1 from n where i < 12345) \
+         select i from n",
+    );
+    app.keys("secondary-enter");
+    app.idle();
+    let json = export(&mut app, "export as json", "numbers.json");
+    assert_eq!(json.matches("\"i\": ").count(), 12345);
+    assert!(json.ends_with("\"i\": 12345\n  }\n]\n"));
+
+    // An export must not run a function again, because the function can change data.
+    app.query(
+        "with recursive n(i) as (select 1 union all select i + 1 from n where i < 12345) \
+         select i from n",
+    );
+    app.keys("secondary-enter");
+    app.idle();
+    app.keys("secondary-p");
+    app.type_text("export as json");
+    app.keys("enter");
+    assert!(!app.cx.did_prompt_for_new_path());
+}

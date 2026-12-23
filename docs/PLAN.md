@@ -79,7 +79,7 @@ crates/app    GPUI interface. Its only SQL is COMMIT and ROLLBACK.
 - [x] Copy rows as CSV, JSON, and SQL
 - [x] Connect Claude, ChatGPT, and Codex with one click
 - [x] Table structure: columns, indexes, and keys. View only.
-- [ ] Export a full table or result to a file
+- [x] Export a full table or result to a file
 - [x] Go to the row of a foreign key
 - [ ] Switch the schema without a new connection
 - [x] Color for a connection, for example red for production

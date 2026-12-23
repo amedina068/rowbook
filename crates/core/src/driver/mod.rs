@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     ColumnInfo, ConnectionConfig, Databases, DbObject, Dialect, Error, ForeignKey, IndexInfo,
-    Result, ResultSet, SafeMode, TableRef, Value, sql, tunnel::Tunnel,
+    Result, ResultSet, SafeMode, TableRef, Value, export::FileWriter, sql, tunnel::Tunnel,
 };
 
 mod mysql;
@@ -42,6 +42,9 @@ trait Driver: Send + Sync {
     /// Runs one statement. Keeps a maximum of `max_rows` rows. If `stop_early` is set, it stops the
     /// server at the limit. Without it, a server driver reads the other rows and drops them.
     async fn query(&self, sql: &str, max_rows: usize, stop_early: bool) -> Result<ResultSet>;
+
+    /// Runs one query and writes all its rows. Returns the number of rows.
+    async fn export(&self, sql: &str, out: FileWriter) -> Result<u64>;
 
     async fn commit(&self, statements: &[String]) -> Result<()>;
 
@@ -291,6 +294,22 @@ impl Connection {
             self.lost_state.store(false, Ordering::SeqCst);
         }
         result
+    }
+
+    /// Writes all the rows of a query to a file. The query must only read, because the user does not
+    /// expect that an export changes data.
+    pub async fn export(&self, sql: &str, out: FileWriter) -> Result<u64> {
+        let _running = self.start();
+        let session = if self.in_transaction() {
+            self.session().await?
+        } else {
+            self.live_session().await?
+        };
+        if self.lost_state.swap(false, Ordering::SeqCst) {
+            return Err(Error::NewSession);
+        }
+        let result = session.export(sql, out).await;
+        self.check(result).await
     }
 
     /// Runs all statements in one transaction. Each one must change exactly one row. If one

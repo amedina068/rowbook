@@ -330,6 +330,7 @@ impl Workspace {
                 .px_2()
                 .pb_2(),
             )
+            .children(self.render_job(cx))
             .child(
                 h_flex()
                     .p_2()
