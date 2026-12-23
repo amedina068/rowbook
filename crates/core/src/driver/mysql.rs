@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     ColumnInfo, ConnectionConfig, Databases, DbObject, Dialect, Error, ForeignKey, IndexInfo,
-    ObjectKind, Result, ResultSet, SafeMode, TableRef, TlsMode, Value,
+    ObjectKind, Result, ResultSet, SafeMode, TableRef, TlsMode, Value, export::FileWriter,
 };
 
 pub struct MySql {
@@ -315,6 +315,37 @@ impl Driver for MySql {
             self.in_transaction.store(open, Ordering::SeqCst);
         }
         result
+    }
+
+    async fn export(&self, sql: &str, mut out: FileWriter) -> Result<u64> {
+        let mut connection = self.connection.lock().await;
+        check_single(&mut connection, sql).await?;
+        let mut rows = connection.query_iter(sql).await?;
+        let columns = rows.columns().unwrap_or_default();
+        let types: Vec<_> = columns.iter().map(|c| c.column_type()).collect();
+        let names = columns.iter().map(|c| c.name_str().into());
+        let mut problem = out.columns(names.collect()).err();
+        loop {
+            match rows.next().await {
+                Ok(Some(row)) if problem.is_none() => {
+                    let values = row.unwrap().into_iter().zip(&types);
+                    let values: Vec<_> = values.map(|(v, t)| value(v, *t)).collect();
+                    problem = out.row(&values).err();
+                    if problem.is_some() {
+                        // The server would send all the other rows.
+                        _ = self.cancel().await;
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) if problem.is_some() => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        match problem {
+            Some(error) => Err(error),
+            None => out.finish(),
+        }
     }
 
     async fn commit(&self, statements: &[String]) -> Result<()> {

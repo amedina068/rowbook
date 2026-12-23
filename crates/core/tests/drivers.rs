@@ -8,7 +8,9 @@ use tokio::io::AsyncWriteExt as _;
 use rowbook_core::{
     ChangeSet, Connection, ConnectionConfig, ConnectionStore, Dialect, Error, Filter, FilterOp,
     NewValue, ObjectKind, SafeMode, Sort, SshConfig, TableQuery, TableRef, TlsMode, Uuid, Value,
-    connect, mcp::Server,
+    connect,
+    export::{FileFormat, FileWriter, Progress},
+    mcp::Server,
 };
 
 #[derive(Clone)]
@@ -324,6 +326,77 @@ async fn keys_and_pages(target: Target) {
         }
         assert_eq!(seen, expected);
     }
+}
+
+/// An export writes all the rows, and its SQL makes the same rows again.
+async fn exports(target: Target) {
+    let db = target.connect().await.unwrap();
+    let dialect = db.dialect();
+    let name = format!("export_{}", Uuid::new_v4().simple());
+    let id = match dialect {
+        Dialect::Postgres => "INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY",
+        _ => "INTEGER PRIMARY KEY",
+    };
+    let run = async |sql: String| db.query(&sql, 9999).await.unwrap();
+    run(format!("CREATE TABLE {name} (id {id}, note VARCHAR(99))")).await;
+    let numbers = (1..=1200).map(|n| match n % 3 {
+        0 => "(NULL)".to_string(),
+        1 => {
+            let text = dialect.quote_text(&format!("it's; {n}, \"x\"\n\\"));
+            format!("({})", text.unwrap())
+        }
+        _ => "('')".into(),
+    });
+    let numbers: Vec<_> = numbers.collect();
+    let numbered = dialect != Dialect::MySql;
+    let (names, numbers) = match numbered {
+        true => ("note", numbers),
+        false => {
+            let rows = numbers.iter().enumerate();
+            let rows = rows.map(|(n, row)| format!("({}, {}", n + 1, &row[1..]));
+            ("id, note", rows.collect())
+        }
+    };
+    run(format!(
+        "INSERT INTO {name} ({names}) VALUES {}",
+        numbers.join(", ")
+    ))
+    .await;
+    let objects = db.objects().await.unwrap();
+    let object = objects.iter().find(|object| object.table.name == name);
+    let table = object.unwrap().table.clone();
+    let select = format!("SELECT id, note FROM {name} ORDER BY id");
+    let before = run(select.clone()).await.rows;
+    assert_eq!(before.len(), 1200);
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("rows.sql");
+    let progress = Arc::new(Progress::default());
+    let file = |progress: &Arc<Progress>| {
+        let format = FileFormat::Sql(dialect, table.clone());
+        FileWriter::create(&path, format, Vec::new(), progress.clone()).unwrap()
+    };
+    assert_eq!(db.export(&select, file(&progress)).await.unwrap(), 1200);
+    assert_eq!(progress.rows(), 1200);
+
+    // The session continues to work after an export that stopped.
+    let progress = Arc::new(Progress::default());
+    progress.stop();
+    let result = db.export(&select, file(&progress)).await;
+    assert!(matches!(result, Err(Error::Stopped)), "{result:?}");
+    assert!(
+        db.export("SELECT nothing FROM", file(&progress))
+            .await
+            .is_err()
+    );
+
+    run(format!("DELETE FROM {name}")).await;
+    let sql = std::fs::read_to_string(&path).unwrap();
+    for range in rowbook_core::sql::split(&sql, dialect) {
+        run(sql[range].to_string()).await;
+    }
+    assert_eq!(run(select).await.rows, before);
+    run(format!("DROP TABLE {name}")).await;
 }
 
 /// The server closes the session. The next read opens a new one, and a save does too.
@@ -674,6 +747,7 @@ async fn sqlite() {
     contract(target.clone()).await;
     one_statement_for_each_request(target.clone()).await;
     keys_and_pages(target.clone()).await;
+    exports(target.clone()).await;
     follows_open_transactions(target.clone(), &["SAVEPOINT a"], "RELEASE a").await;
     follows_open_transactions(target, &["BEGIN"], "ROLLBACK").await;
 }
@@ -699,6 +773,7 @@ async fn postgres() {
         opens_without_a_database(target.clone()).await;
         follows_open_transactions(target.clone(), &["BEGIN"], "COMMIT").await;
         keys_and_pages(target.clone()).await;
+        exports(target.clone()).await;
         opens_again(target).await;
     }
 }
@@ -720,6 +795,7 @@ async fn mysql() {
         follows_open_transactions(target.clone(), &["START TRANSACTION"], "ROLLBACK").await;
         one_statement_for_each_request(target.clone()).await;
         keys_and_pages(target.clone()).await;
+        exports(target.clone()).await;
         opens_again(target).await;
     }
 }
@@ -741,6 +817,7 @@ async fn mariadb() {
         follows_open_transactions(target.clone(), &["START TRANSACTION"], "ROLLBACK").await;
         one_statement_for_each_request(target.clone()).await;
         keys_and_pages(target.clone()).await;
+        exports(target.clone()).await;
         opens_again(target).await;
     }
 }

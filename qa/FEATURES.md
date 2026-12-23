@@ -75,6 +75,13 @@ On Linux, use `Ctrl` where this file says `⌘`. The demo database is a shop wit
 3. Go back to `orders`. Press `Esc`. The rows return.
 4. Change a cell and do not save it. Open and close the structure. The change is still there.
 
+## F-08c Export to a file
+
+1. Open `orders`. Select **More** (`…`) at the top, then **Export as CSV…**. Select a folder. A message shows the number of rows and the name of the file.
+2. Add a filter and export again. The file has only the rows that match the filter.
+3. Run a query that returns more than 10,000 rows. Export the result as JSON. The file has all the rows.
+4. Export a large table. The bottom of the sidebar shows the number of rows. Select **Stop**. There is no new file.
+
 ## F-09 Queries
 
 1. Press `⌘T`. Type `select * from ord`. The app suggests table names.

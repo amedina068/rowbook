@@ -16,6 +16,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
+    notification::Notification,
     resizable::{h_resizable, resizable_panel},
     spinner::Spinner,
     v_flex,
@@ -36,7 +37,10 @@ use crate::{
     welcome::Session,
 };
 
+mod jobs;
 mod sidebar;
+
+pub use jobs::{Export, Source, StartExport};
 
 /// A pause of this length in the typing writes the query to the disk.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
@@ -75,8 +79,8 @@ pub struct Workspace {
     marked: Option<usize>,
     list: UniformListScrollHandle,
     /// Each item keeps its state, so the user can go to another item and come back.
-    tables: HashMap<TableRef, (Entity<TableTab>, [Subscription; 2])>,
-    editors: HashMap<String, (Entity<QueryTab>, [Subscription; 3])>,
+    tables: HashMap<TableRef, (Entity<TableTab>, [Subscription; 3])>,
+    editors: HashMap<String, (Entity<QueryTab>, [Subscription; 4])>,
     active: Option<Item>,
     previous: Option<Item>,
     load_error: Option<SharedString>,
@@ -89,6 +93,7 @@ pub struct Workspace {
     task: Option<Task<()>>,
     /// The database that opens now.
     switching: Option<(SharedString, Task<()>)>,
+    job: Option<jobs::Job>,
     _events: Vec<Subscription>,
 }
 
@@ -151,6 +156,7 @@ impl Workspace {
             focus: cx.focus_handle(),
             task: None,
             switching: None,
+            job: None,
             _events: vec![events, quit, activation],
         };
         workspace.focus.focus(window, cx);
@@ -312,10 +318,11 @@ impl Workspace {
             let tab = cx.new(|cx| TableTab::new(session, catalog, object, window, cx));
             // The sidebar shows a mark for changes, so draw it again with the table.
             let changes = cx.observe(&tab, |_, _, cx| cx.notify());
-            let links = cx.subscribe_in(&tab, window, |this, _, event, window, cx| {
+            let links = cx.subscribe_in(&tab, window, |this, _, event: &OpenRow, window, cx| {
                 this.open_row(event, window, cx);
             });
-            self.tables.insert(table, (tab, [changes, links]));
+            let exports = self.follow_exports(&tab, window, cx);
+            self.tables.insert(table, (tab, [changes, links, exports]));
         }
         self.show(item, window, cx);
     }
@@ -390,12 +397,26 @@ impl Workspace {
             let tables = cx.subscribe_in(&tab, window, |this, _, _: &TablesChanged, window, cx| {
                 this.load_objects(window, cx);
             });
+            let exports = self.follow_exports(&tab, window, cx);
             // The sidebar shows if the query runs or has an open transaction.
             let status = cx.observe(&tab, |_, _, cx| cx.notify());
             self.editors
-                .insert(id.clone(), (tab, [events, tables, status]));
+                .insert(id.clone(), (tab, [events, tables, exports, status]));
         }
         self.show(Item::Query(id), window, cx);
+    }
+
+    fn follow_exports<T: EventEmitter<StartExport>>(
+        &self,
+        tab: &Entity<T>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(tab, window, |this, _, event: &StartExport, window, cx| {
+            if let Some(export) = event.0.take() {
+                this.export(export, window, cx);
+            }
+        })
     }
 
     fn new_query(&mut self, _: &NewQuery, window: &mut Window, cx: &mut Context<Self>) {
@@ -703,6 +724,7 @@ impl Workspace {
             changes: self.change_count(cx),
             transactions: tabs().filter(|tab| tab.in_transaction()).count(),
             running: tabs().filter(|tab| !tab.is_idle()).count(),
+            job: self.has_job(),
         };
         if unsaved.is_empty() {
             return then(window, cx);
@@ -881,6 +903,11 @@ impl Workspace {
         if let Some(Item::Query(id)) = self.active.clone() {
             self.confirm_delete_query(id, window, cx);
         }
+    }
+
+    #[cfg(test)]
+    pub fn works_with_a_file(&self) -> bool {
+        self.has_job()
     }
 
     #[cfg(test)]
