@@ -9,7 +9,7 @@ EOF
 
 Commands: click, move, drag, scroll, key, type, wait <ms>, find, windows, screenshot <path>,
 resize <width> <height>, appearance light|dark. A target is `x y`, `label:"Text"`, `id:"name"`,
-or `role:button`. Add `count=2` for a double click and `button=right` for a right click.
+or `role:button`. Add `count=2` for a double click and `right` for a right click.
 """
 import glob
 import os

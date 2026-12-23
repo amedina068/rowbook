@@ -537,6 +537,17 @@ impl Workspace {
         self.update_rows(cx);
     }
 
+    /// Opens the query, and puts the cursor in its name.
+    fn rename_query(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_query(id, window, cx);
+        // A menu that closes moves the focus first.
+        cx.defer_in(window, |this, window, cx| {
+            if let Some(query) = this.active_query() {
+                query.update(cx, |query, cx| query.rename(window, cx));
+            }
+        });
+    }
+
     fn confirm_delete_query(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(query) = self.queries.iter().find(|query| query.id == id) else {
             return;
@@ -821,7 +832,7 @@ impl Workspace {
         content.child(
             v_flex()
                 .size_full()
-                .child(content_bar("", div(), div(), cx))
+                .child(content_bar(div(), div(), div(), cx))
                 .child(
                     v_flex()
                         .flex_1()
@@ -902,6 +913,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::disconnect))
             .on_action(cx.listener(Self::focus_search))
+            .on_action(cx.listener(|this, _: &RenameQuery, window, cx| {
+                if let Some(Item::Query(id)) = this.active.clone() {
+                    this.rename_query(id, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &DeleteQuery, window, cx| {
                 if let Some(Item::Query(id)) = this.active.clone() {
                     this.confirm_delete_query(id, window, cx);

@@ -12,11 +12,12 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, FocusableExt as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{self, Editor, EditorState, InputEvent},
+    input::{self, Editor, EditorState, Input, InputEvent, InputState},
     resizable::{resizable_panel, v_resizable},
     spinner::Spinner,
     tab::{Tab, TabBar},
     table::{DataTable, TableEvent, TableState},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -24,7 +25,7 @@ use gpui_kit::*;
 use rowbook_core::{
     Connection, ConnectionConfig, Dialect, Error, ResultSet, SafeMode,
     config::Decision,
-    queries::title,
+    queries::{is_from_agent, rename, title},
     sql::{self, split, statement_at},
 };
 
@@ -37,7 +38,7 @@ use crate::{
         track_selection,
     },
     runtime,
-    ui::content_bar,
+    ui::{bar_title, content_bar},
     welcome::Session,
 };
 
@@ -70,17 +71,14 @@ pub struct SqlChanged(pub String);
 
 impl EventEmitter<SqlChanged> for QueryTab {}
 
-/// `suggest_query` of the MCP server gives this title.
-fn is_from_agent(sql: &str) -> bool {
-    title(sql).starts_with("Agent:")
-}
-
 pub struct QueryTab {
     session: Session,
     connection: Arc<Connection>,
     catalog: SharedCatalog,
     editor: Entity<EditorState>,
     title: SharedString,
+    /// The field for a new name.
+    name: Option<(Entity<InputState>, Subscription)>,
     statements: usize,
     results: Vec<Finished>,
     selected: usize,
@@ -128,6 +126,7 @@ impl QueryTab {
         let mut tab = Self {
             statements: split(&sql, dialect).len(),
             title: title(&sql).to_string().into(),
+            name: None,
             session,
             connection,
             catalog,
@@ -150,6 +149,92 @@ impl QueryTab {
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         self.editor
             .update(cx, |editor, cx| editor.focus(window, cx));
+    }
+
+    /// Changes the title into a text field.
+    pub fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.title.clone();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Name")
+                .default_value(name)
+        });
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        let events = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                this.finish_rename(true, window, cx);
+            }
+            _ => {}
+        });
+        self.name = Some((input, events));
+        cx.notify();
+    }
+
+    fn finish_rename(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((input, _)) = self.name.take() else {
+            return;
+        };
+        cx.notify();
+        let name = input.read(cx).value();
+        if keep && name != self.title {
+            self.editor.update(cx, |editor, cx| {
+                let sql = editor.value();
+                let (range, text) = rename(&sql, &name);
+                // The editor counts UTF-16 units. This change is one step of undo.
+                let units = |end: usize| sql[..end].encode_utf16().count();
+                let changed = units(range.start)..units(range.end);
+                let cursor = match editor.cursor().checked_sub(range.end) {
+                    Some(after) => range.start + text.len() + after,
+                    None => range.start + text.len(),
+                };
+                editor.replace_text_in_range(Some(changed), &text, window, cx);
+                // The cursor stays in the SQL, so the next key does not change the name.
+                let sql = editor.value();
+                let before = sql.get(..cursor).unwrap_or(&sql);
+                let line = before.rsplit('\n').next().unwrap_or_default();
+                let position = input::Position::new(
+                    before.matches('\n').count() as u32,
+                    line.encode_utf16().count() as u32,
+                );
+                editor.set_cursor_position(position, window, cx);
+            });
+        }
+        if input.focus_handle(cx).is_focused(window) {
+            self.focus(window, cx);
+        }
+    }
+
+    fn render_title(&self, cx: &Context<Self>) -> AnyElement {
+        if let Some((input, _)) = &self.name {
+            return div()
+                .key_context("QueryName")
+                .w(px(320.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_action(cx.listener(|this, _: &CancelEdit, window, cx| {
+                    this.finish_rename(false, window, cx);
+                }))
+                .child(Input::new(input).small().aria_label("Name of the query"))
+                .into_any_element();
+        }
+        let theme = cx.theme();
+        bar_title(self.title.clone())
+            .id("query-name")
+            .role(Role::Button)
+            .aria_label("Rename query")
+            // The space around the text is for the hover, so the text aligns with the other titles.
+            .px_1()
+            .mx(px(-4.))
+            .rounded(theme.radius)
+            .cursor_text()
+            .hover(|this| this.bg(theme.foreground.opacity(0.05)))
+            .tooltip(|window, cx| Tooltip::new("Rename").build(window, cx))
+            // Without this, the click moves the window.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| this.rename(window, cx)))
+            .into_any_element()
     }
 
     fn sql_changed(&mut self, cx: &mut Context<Self>) {
@@ -519,7 +604,7 @@ impl QueryTab {
             })
             .child(run);
         content_bar(
-            self.title.clone(),
+            self.render_title(cx),
             h_flex().gap_2().children(other).children(status),
             actions,
             cx,

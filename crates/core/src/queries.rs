@@ -1,6 +1,9 @@
 //! The saved queries. Each query is one `.sql` file, so other programs can also read it.
 
-use std::path::{Path, PathBuf};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -43,6 +46,53 @@ pub fn title(sql: &str) -> &str {
         line.strip_prefix("--").unwrap_or(line).trim()
     });
     lines.find(|line| !line.is_empty()).unwrap_or("New query")
+}
+
+/// `suggest_query` of the MCP server starts a title with this text.
+const AGENT: &str = "Agent:";
+
+pub fn is_from_agent(sql: &str) -> bool {
+    title(sql).starts_with(AGENT)
+}
+
+/// The change that gives a query this name: a range of the text, and its new text. The name is a
+/// comment in the first line. An empty name removes the comment.
+///
+/// The query of an agent keeps its mark, because Rowbook asks before it runs such a query.
+pub fn rename(sql: &str, name: &str) -> (Range<usize>, String) {
+    const MAX: usize = 100;
+    let name: String = name
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\t')
+        .collect();
+    let mut name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((end, _)) = name.char_indices().nth(MAX) {
+        name.truncate(end);
+    }
+    if is_from_agent(sql) && !name.starts_with(AGENT) {
+        name = format!("{AGENT} {name}").trim().into();
+    }
+    let mut start = 0;
+    for line in sql.split_inclusive('\n') {
+        let end = start + line.len();
+        let text = line.trim();
+        if let Some(comment) = text.strip_prefix("--")
+            && !comment.trim().is_empty()
+        {
+            return match name.as_str() {
+                "" => (start..end, String::new()),
+                name => (start..start + line.trim_end().len(), format!("-- {name}")),
+            };
+        }
+        if !text.is_empty() && text != "--" {
+            break;
+        }
+        start = end;
+    }
+    match name.as_str() {
+        "" => (0..0, String::new()),
+        name => (0..0, format!("-- {name}\n")),
+    }
 }
 
 /// The folder with the queries of one connection.
@@ -179,7 +229,7 @@ impl QueryStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{QueryStore, SavedQuery, title};
+    use super::{QueryStore, SavedQuery, rename, title};
 
     fn query(sql: &str) -> SavedQuery {
         SavedQuery {
@@ -194,6 +244,37 @@ mod tests {
         assert_eq!(title("\n  select 1\nfrom x"), "select 1");
         assert_eq!(title("-- Late orders\nselect 1"), "Late orders");
         assert_eq!(title("--\nselect 1"), "select 1");
+    }
+
+    #[test]
+    fn a_name_is_the_first_line() {
+        let named = |sql: &str, name: &str| {
+            let (range, text) = rename(sql, name);
+            let mut sql = sql.to_string();
+            sql.replace_range(range, &text);
+            sql
+        };
+        assert_eq!(named("select 1", "Late orders"), "-- Late orders\nselect 1");
+        assert_eq!(named("", "Late orders"), "-- Late orders\n");
+        assert_eq!(named("-- Old\nselect 1", "New"), "-- New\nselect 1");
+        assert_eq!(
+            named("\n--\n  -- Old\r\nselect 1", "New"),
+            "\n--\n-- New\r\nselect 1"
+        );
+        assert_eq!(named("select 1\n-- end", "New"), "-- New\nselect 1\n-- end");
+        assert_eq!(named("-- Old\nselect 1", "  "), "select 1");
+        assert_eq!(named("select 1", ""), "select 1");
+        // A line break must not start a statement.
+        assert_eq!(named("select 1", "a\n drop\r x"), "-- a drop x\nselect 1");
+        assert_eq!(
+            title(&named("select 1", &"é".repeat(500))).chars().count(),
+            100
+        );
+        assert_eq!(
+            named("-- Agent: Old\nselect 1", "New"),
+            "-- Agent: New\nselect 1"
+        );
+        assert_eq!(named("-- Agent: Old\nselect 1", ""), "-- Agent:\nselect 1");
     }
 
     #[test]

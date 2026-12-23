@@ -39,7 +39,7 @@ use crate::{
         select_to, selected_rows, track_selection,
     },
     runtime,
-    ui::content_bar,
+    ui::{bar_title, content_bar},
     welcome::Session,
 };
 
@@ -1050,7 +1050,12 @@ impl TableTab {
             .when(read_only.is_none(), |this| this.child(add))
             .child(filter)
             .child(refresh);
-        content_bar(self.object.table.name.clone(), details, actions, cx)
+        content_bar(
+            bar_title(self.object.table.name.clone()),
+            details,
+            actions,
+            cx,
+        )
     }
 }
 

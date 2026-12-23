@@ -21,7 +21,7 @@ Rowbook has three goals:
 - Edit cells, add rows, and delete rows. One transaction saves all the changes.
 - Change to another database of the server at the top of the sidebar
 - SQL editor with suggestions for tables, aliases, and columns
-- Queries that save themselves. Each query is a plain `.sql` file, and its first line is its name.
+- Queries that save themselves. Select the title to give a query a name. Each query is a plain `.sql` file, and its name is a comment in the first line.
 - A panel for long text and JSON
 - Go from a foreign key to its row
 - Copy rows as text, CSV, JSON, or `INSERT`

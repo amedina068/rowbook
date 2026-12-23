@@ -76,6 +76,7 @@ On Linux, use `Ctrl` where this file says `⌘`. The demo database is a shop wit
 4. Write two statements with `;`. Press `⌘⇧↵`. Both results appear.
 5. Run a slow query. The list shows that it runs. Cancel it. The result says **Stopped**.
 6. Leave the query and return. The text is there. Its first line is its name in the list.
+7. Select the title at the top, type a name, and press `↵`. The list shows the name, and the first line of the SQL is a comment with it. `Esc` keeps the old name. A double-click in the list and **Rename query** in its menu do the same.
 
 ## F-10 Commands
 
