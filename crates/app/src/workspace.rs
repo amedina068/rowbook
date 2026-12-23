@@ -28,7 +28,7 @@ use crate::{
     actions::*,
     catalog::{Catalog, SharedCatalog},
     dialogs::{self, Unsaved},
-    palette::{Choice, Place, object_icon, palette},
+    palette::{Choice, Groups, Place, databases, object_icon, palette},
     query_tab::{QueryTab, SqlChanged},
     runtime,
     table_tab::{OpenRow, SAVING, TableTab},
@@ -43,6 +43,11 @@ pub struct Closed;
 
 impl EventEmitter<Closed> for Workspace {}
 
+/// The user chose another database of the same server.
+pub struct Switched(pub Session);
+
+impl EventEmitter<Switched> for Workspace {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Item {
     Table(TableRef),
@@ -54,6 +59,7 @@ enum SidebarRow {
     Title(SharedString),
     Query { id: String, title: SharedString },
     Object(DbObject),
+    Database(SharedString),
 }
 
 pub struct Workspace {
@@ -79,6 +85,8 @@ pub struct Workspace {
     loaded: bool,
     focus: FocusHandle,
     task: Option<Task<()>>,
+    /// The database that opens now.
+    switching: Option<(SharedString, Task<()>)>,
     _events: Vec<Subscription>,
 }
 
@@ -109,7 +117,13 @@ impl Workspace {
                 this.load_new_queries(cx);
             }
         });
-        window.set_window_title(&session.config.title());
+        let title = session.config.title();
+        window.set_window_title(&match session.config.database.as_str() {
+            name if !session.databases.is_empty() && !name.is_empty() => {
+                format!("{name} · {title}")
+            }
+            _ => title,
+        });
         let (queries, problem) = store.load();
         if let Some(error) = problem {
             window.push_notification(error.to_string(), cx);
@@ -134,6 +148,7 @@ impl Workspace {
             loaded: false,
             focus: cx.focus_handle(),
             task: None,
+            switching: None,
             _events: vec![events, quit, activation],
         };
         workspace.focus.focus(window, cx);
@@ -170,14 +185,24 @@ impl Workspace {
     fn load_objects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.load_new_queries(cx);
         let driver = self.session.browse.clone();
-        let work = runtime::run(async move { driver.objects().await });
+        let needs_database = self.session.needs_database();
+        let work = runtime::run(async move {
+            let databases = driver.databases().await?.names;
+            // Without a database, MySQL gives the tables of all databases in one list.
+            let objects = match needs_database {
+                true => Vec::new(),
+                false => driver.objects().await?,
+            };
+            Ok::<_, Error>((databases, objects))
+        });
         self.task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             _ = this.update_in(cx, |this, window, cx| {
                 let is_first = !this.loaded;
                 this.loaded = true;
                 match result {
-                    Ok(objects) => {
+                    Ok((databases, objects)) => {
+                        this.session.databases = databases;
                         *this.catalog.borrow_mut() = Catalog {
                             objects,
                             ..Default::default()
@@ -226,6 +251,17 @@ impl Workspace {
                 rows.extend(next.map(|text| SidebarRow::Title(text.to_string().into())));
             }
             rows.push(SidebarRow::Object(object.clone()));
+        }
+        drop(catalog);
+        if self.session.needs_database() {
+            let names = self.session.databases.iter().filter(|name| found(name));
+            let names: Vec<_> = names
+                .map(|name| SidebarRow::Database(name.clone().into()))
+                .collect();
+            if !names.is_empty() {
+                rows.push(SidebarRow::Title("Databases".into()));
+                rows.extend(names);
+            }
         }
         self.rows = Rc::new(rows);
         self.marked = None;
@@ -514,11 +550,59 @@ impl Workspace {
     /// Opens the row of the arrow keys, or the first row.
     fn open_marked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.marked.or_else(|| self.next_row(None, true));
-        match index.and_then(|index| self.rows.get(index)).cloned() {
-            Some(SidebarRow::Query { id, .. }) => self.open_query(id, window, cx),
-            Some(SidebarRow::Object(object)) => self.open_table(object, window, cx),
-            Some(SidebarRow::Title(_)) | None => {}
+        if let Some(row) = index.and_then(|index| self.rows.get(index)).cloned() {
+            self.open_sidebar_row(row, window, cx);
         }
+    }
+
+    fn open_sidebar_row(&mut self, row: SidebarRow, window: &mut Window, cx: &mut Context<Self>) {
+        match row {
+            SidebarRow::Query { id, .. } => self.open_query(id, window, cx),
+            SidebarRow::Object(object) => self.open_table(object, window, cx),
+            SidebarRow::Database(name) => self.switch_database(name.to_string(), window, cx),
+            SidebarRow::Title(_) => {}
+        }
+    }
+
+    /// Opens another database of this server. The work here stays until the new one is open.
+    pub fn switch_database(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.config.database == name {
+            return;
+        }
+        let session = self.session.clone();
+        let target = name.clone();
+        let work = runtime::run(async move { session.with_database(target).await });
+        let task = cx.spawn_in(window, {
+            let name = name.clone();
+            async move |this, cx| {
+                let result = work.await;
+                _ = this.update_in(cx, |this, window, cx| {
+                    this.switching = None;
+                    cx.notify();
+                    match result {
+                        Ok(session) => this.leave_for(session, window, cx),
+                        Err(error) => {
+                            let message = format!("Tablero cannot open {name}. {error}");
+                            window.push_notification(message, cx);
+                        }
+                    }
+                });
+            }
+        });
+        self.switching = Some((name.into(), task));
+        cx.notify();
+    }
+
+    fn leave_for(&mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) {
+        let (this, store) = (cx.entity(), self.store.clone());
+        self.leave(window, cx, move |_, cx| {
+            if session.chooses_database {
+                // Without this file, the user chooses the database again. That is not an error.
+                _ = store.save_last_database(&session.config.database);
+            }
+            // `leave` can call this function immediately. Then the view is not free yet.
+            cx.defer(move |cx| this.update(cx, |_, cx| cx.emit(Switched(session))));
+        });
     }
 
     /// The next row that is not a title.
@@ -600,22 +684,48 @@ impl Workspace {
 
     // Palette
 
-    fn open_palette(&mut self, _: &OpenPalette, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_dialog(cx) {
+    fn open_databases(&mut self, _: &SwitchDatabase, window: &mut Window, cx: &mut Context<Self>) {
+        let names = self.session.databases.clone();
+        if names.is_empty() {
             return;
         }
-        let objects = Rc::new(self.catalog.borrow().objects.clone());
-        let queries = Rc::new(self.queries.clone());
+        let open = self.session.config.database.clone();
+        self.open_choices("Choose a database", window, cx, move |query| {
+            databases(&names, &open, query)
+        });
+    }
+
+    fn open_palette(&mut self, _: &OpenPalette, window: &mut Window, cx: &mut Context<Self>) {
+        let objects = self.catalog.borrow().objects.clone();
+        let queries = self.queries.clone();
+        let has_databases = !self.session.databases.is_empty();
         let place = match &self.active {
             None => Place::Nothing,
             Some(Item::Table(_)) => Place::Table,
             Some(Item::Query(_)) => Place::Query,
         };
+        self.open_choices("Open a table, or run a command", window, cx, move |query| {
+            palette(&objects, &queries, place, has_databases, query)
+        });
+    }
+
+    /// Shows a list with a search. `find` gives the choices for the text of the user.
+    fn open_choices(
+        &mut self,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        find: impl Fn(&str) -> Groups + 'static,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let find = Rc::new(find);
         let state = cx.new(|cx| CommandState::new(window, cx));
         let this = cx.entity();
         let first = Rc::new(Cell::new(true));
         window.open_dialog(cx, move |dialog, _, _| {
-            let (objects, queries) = (objects.clone(), queries.clone());
+            let find = find.clone();
             let (this, first, state) = (this.clone(), first.clone(), state.clone());
             dialog
                 .close_button(false)
@@ -629,7 +739,7 @@ impl Workspace {
                         });
                     }
                     let this = this.clone();
-                    let groups = palette(&objects, &queries, place, &state.read(cx).query(cx));
+                    let groups = find(&state.read(cx).query(cx));
                     let items = groups.iter().map(|(label, choices)| {
                         let items = choices.iter().map(Choice::item);
                         CommandGroup::new().label(*label).items(items)
@@ -640,7 +750,7 @@ impl Workspace {
                         // `palette` finds and sorts the items.
                         .filterable(false)
                         .on_query(|_, window, _| window.refresh())
-                        .placeholder("Open a table, or run a command")
+                        .placeholder(placeholder)
                         .on_confirm(move |index, window, cx| {
                             window.close_dialog(cx);
                             let choice = groups.get(index.section);
@@ -663,6 +773,7 @@ impl Workspace {
         match choice {
             Choice::Table(object) => self.open_table(object, window, cx),
             Choice::Query(query) => self.open_query(query.id, window, cx),
+            Choice::Database { name, .. } => self.switch_database(name, window, cx),
             Choice::Reload => self.load_objects(window, cx),
             Choice::Command(_, _, action) => {
                 // A command for the open item needs the focus in this item.
@@ -701,39 +812,38 @@ impl Workspace {
                     .into_any_element();
             }
             SidebarRow::Query { id, title } => (
-                Item::Query(id.clone()),
+                Some(Item::Query(id.clone())),
                 IconName::SquareTerminal,
                 title.clone(),
             ),
             SidebarRow::Object(object) => (
-                Item::Table(object.table.clone()),
+                Some(Item::Table(object.table.clone())),
                 object_icon(object),
                 object.table.name.clone().into(),
             ),
+            SidebarRow::Database(name) => (None, IconName::Database, name.clone()),
         };
-        let is_active = self.active.as_ref() == Some(&item);
+        let is_active = item.is_some() && self.active == item;
         let changed = match &item {
-            Item::Table(table) => self
+            Some(Item::Table(table)) => self
                 .tables
                 .get(table)
                 .is_some_and(|(tab, _)| tab.read(cx).change_count(cx) > 0),
-            Item::Query(id) => self
+            Some(Item::Query(id)) => self
                 .editors
                 .get(id)
                 .is_some_and(|(tab, _)| tab.read(cx).in_transaction()),
+            None => false,
         };
         let runs = match &item {
-            Item::Query(id) => self
+            Some(Item::Query(id)) => self
                 .editors
                 .get(id)
                 .is_some_and(|(tab, _)| !tab.read(cx).is_idle()),
-            Item::Table(_) => false,
+            Some(Item::Table(_)) => false,
+            None => self.opens(&name),
         };
-        let object = match row {
-            SidebarRow::Object(object) => Some(object.clone()),
-            _ => None,
-        };
-        let opened = item.clone();
+        let opened = row.clone();
         let line = line
             .id(("item", index))
             .role(Role::Button)
@@ -752,13 +862,9 @@ impl Workspace {
             .when(!is_active, |this| {
                 this.hover(|this| this.bg(theme.foreground.opacity(0.05)))
             })
-            .on_click(
-                cx.listener(move |this, _, window, cx| match (&opened, &object) {
-                    (Item::Query(id), _) => this.open_query(id.clone(), window, cx),
-                    (_, Some(object)) => this.open_table(object.clone(), window, cx),
-                    _ => {}
-                }),
-            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_sidebar_row(opened.clone(), window, cx);
+            }))
             .child(
                 Icon::new(icon)
                     .size_3p5()
@@ -788,7 +894,7 @@ impl Workspace {
                         .bg(theme.warning),
                 )
             });
-        let Item::Query(id) = item else {
+        let Some(Item::Query(id)) = item else {
             return line.into_any_element();
         };
         let this = cx.entity();
@@ -803,6 +909,67 @@ impl Workspace {
             )
         })
         .into_any_element()
+    }
+
+    fn opens(&self, database: &str) -> bool {
+        matches!(&self.switching, Some((name, _)) if name == database)
+    }
+
+    /// The database that is open. It looks like a field, so the user sees that it can change.
+    fn render_database(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let name = &self.session.config.database;
+        let (label, color) = match &self.switching {
+            Some((name, _)) => (name.clone(), theme.muted_foreground),
+            None if name.is_empty() => ("Choose a database".into(), theme.muted_foreground),
+            None => (name.clone().into(), theme.sidebar_foreground),
+        };
+        let icon = if self.switching.is_some() {
+            Spinner::new().xsmall().into_any_element()
+        } else {
+            Icon::new(IconName::Database)
+                .size_3p5()
+                .flex_shrink_0()
+                .text_color(theme.muted_foreground)
+                .into_any_element()
+        };
+        Button::new("database")
+            .outline()
+            .small()
+            .w_full()
+            .accessibility_label(format!("Database: {label}"))
+            .tooltip_with_action("Switch database", &SwitchDatabase, Some("Workspace"))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .child(icon)
+                    .child(short_text(label).flex_1().text_color(color).text_left())
+                    .child(
+                        Icon::new(IconName::ChevronsUpDown)
+                            .size_3()
+                            .flex_shrink_0()
+                            .text_color(theme.muted_foreground),
+                    ),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_databases(&SwitchDatabase, window, cx);
+            }))
+    }
+
+    fn new_query_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        cx: &Context<Self>,
+    ) -> Button {
+        Button::new(id)
+            .small()
+            .icon(IconName::SquareTerminal)
+            .label(label)
+            .tooltip_with_action("New query", &NewQuery, Some("Workspace"))
+            .on_click(cx.listener(|this, _, window, cx| this.new_query(&NewQuery, window, cx)))
     }
 
     /// The connection is at the bottom, because the user seldom changes it.
@@ -859,6 +1026,10 @@ impl Workspace {
         let theme = cx.theme();
         let message = match (&self.load_error, self.loaded) {
             (Some(error), _) => Some(error.clone()),
+            (None, true) if self.session.needs_database() => {
+                let is_empty = self.session.databases.is_empty();
+                is_empty.then(|| "This server has no databases.".into())
+            }
             (None, true) if self.catalog.borrow().objects.is_empty() => {
                 Some("This database has no tables.".into())
             }
@@ -866,13 +1037,8 @@ impl Workspace {
             _ => None,
         };
         let is_error = self.load_error.is_some();
-        let new_query = Button::new("new-query")
-            .ghost()
-            .small()
-            .icon(IconName::SquarePen)
-            .accessibility_label("New query")
-            .tooltip_with_action("New query", &NewQuery, Some("Workspace"))
-            .on_click(cx.listener(|this, _, window, cx| this.new_query(&NewQuery, window, cx)));
+        let new_query = self.new_query_button("new-query", "SQL", cx).ghost();
+        let has_databases = !self.session.databases.is_empty();
         v_flex()
             .key_context("Sidebar")
             .on_action(cx.listener(|this, _: &SidebarUp, _, cx| this.move_mark(false, cx)))
@@ -890,6 +1056,9 @@ impl Workspace {
                         .child(h_flex().w_full().justify_end().pr_2().child(new_query)),
                 ),
             )
+            .when(has_databases, |this| {
+                this.child(div().px_2().pb_2().child(self.render_database(cx)))
+            })
             .child(
                 div().px_2().pb_2().child(
                     Input::new(&self.search)
@@ -953,9 +1122,18 @@ impl Workspace {
                         .flex_1()
                         .items_center()
                         .justify_center()
+                        .gap_4()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child("Choose a table to see its rows."),
+                        .child(if self.session.needs_database() {
+                            "Choose a database to see its tables."
+                        } else {
+                            "Choose a table to see its rows, or write SQL."
+                        })
+                        .child(
+                            self.new_query_button("first-query", "New query", cx)
+                                .outline(),
+                        ),
                 ),
         )
     }
@@ -987,6 +1165,16 @@ impl Workspace {
     }
 
     #[cfg(test)]
+    pub fn is_ready(&self) -> bool {
+        self.switching.is_none()
+    }
+
+    #[cfg(test)]
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    #[cfg(test)]
     pub fn objects(&self) -> Vec<DbObject> {
         self.catalog.borrow().objects.clone()
     }
@@ -1001,6 +1189,7 @@ impl Render for Workspace {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(Self::open_palette))
+            .on_action(cx.listener(Self::open_databases))
             .on_action(cx.listener(Self::new_query))
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::disconnect))

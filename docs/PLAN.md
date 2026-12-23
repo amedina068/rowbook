@@ -65,6 +65,7 @@ crates/app    GPUI interface. Its only SQL is COMMIT and ROLLBACK.
 - [x] Connections, keychain, TLS, SSH
 - [x] Table list, continuous scroll, filters, sorting
 - [x] Queries that save themselves
+- [x] Switch between the databases of a server
 - [x] Staged changes with undo, review, and one transaction
 - [x] SQL editor with suggestions, more than one result, and cancel
 - [x] Command palette, light and dark

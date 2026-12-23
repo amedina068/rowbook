@@ -6,8 +6,8 @@ use tablero_core::ConnectionStore;
 use crate::{
     actions::{About, CloseWindow, Minimize},
     theme,
-    welcome::{Connected, Welcome},
-    workspace::{Closed, Workspace},
+    welcome::{Connected, Session, Welcome},
+    workspace::{Closed, Switched, Workspace},
 };
 
 enum Screen {
@@ -18,7 +18,7 @@ enum Screen {
 pub struct AppView {
     store: ConnectionStore,
     screen: Screen,
-    _screen_events: Subscription,
+    _screen_events: Vec<Subscription>,
     _appearance: Subscription,
 }
 
@@ -91,27 +91,42 @@ impl AppView {
         store: ConnectionStore,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (Screen, Subscription) {
+    ) -> (Screen, Vec<Subscription>) {
         let welcome = cx.new(|cx| Welcome::new(store, window, cx));
         let events = cx.subscribe_in(
             &welcome,
             window,
             |this, _, event: &Connected, window, cx| {
-                let session = event.0.clone();
-                let queries = this.store.queries(session.config.id);
-                let workspace = cx.new(|cx| Workspace::new(session, queries, window, cx));
-                this._screen_events =
-                    cx.subscribe_in(&workspace, window, |this, _, _: &Closed, window, cx| {
-                        let (screen, events) = Self::welcome(this.store.clone(), window, cx);
-                        this.screen = screen;
-                        this._screen_events = events;
-                        cx.notify();
-                    });
-                this.screen = Screen::Workspace(workspace);
-                cx.notify();
+                this.open_workspace(event.0.clone(), window, cx);
             },
         );
-        (Screen::Welcome(welcome), events)
+        (Screen::Welcome(welcome), vec![events])
+    }
+
+    pub fn open_workspace(
+        &mut self,
+        session: Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let queries = self.store.queries(session.config.id);
+        let workspace = cx.new(|cx| Workspace::new(session, queries, window, cx));
+        let closed = cx.subscribe_in(&workspace, window, |this, _, _: &Closed, window, cx| {
+            let (screen, events) = Self::welcome(this.store.clone(), window, cx);
+            this.screen = screen;
+            this._screen_events = events;
+            cx.notify();
+        });
+        let switched = cx.subscribe_in(
+            &workspace,
+            window,
+            |this, _, event: &Switched, window, cx| {
+                this.open_workspace(event.0.clone(), window, cx);
+            },
+        );
+        self._screen_events = vec![closed, switched];
+        self.screen = Screen::Workspace(workspace);
+        cx.notify();
     }
 
     #[cfg(test)]

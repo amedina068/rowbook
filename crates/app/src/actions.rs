@@ -40,6 +40,7 @@ actions!(
         SidebarUp,
         SortColumn,
         SwitchConnection,
+        SwitchDatabase,
         ToggleTheme,
         UndoChange,
     ]
@@ -77,6 +78,7 @@ pub fn init(cx: &mut App) {
         bind("secondary-shift-f", FocusSearch, Some("Workspace")),
         bind("up", SidebarUp, Some("Sidebar > Input")),
         bind("down", SidebarDown, Some("Sidebar > Input")),
+        bind("secondary-k", SwitchDatabase, Some("Workspace")),
         bind("secondary-shift-k", SwitchConnection, Some("Workspace")),
         bind("ctrl-tab", GoBack, Some("Workspace")),
         bind("secondary-[", GoBack, Some("Workspace")),
@@ -129,6 +131,7 @@ pub fn init(cx: &mut App) {
                 MenuItem::action("Delete Query", DeleteQuery),
                 MenuItem::separator(),
                 MenuItem::action("Close Window", CloseWindow),
+                MenuItem::action("Switch Database", SwitchDatabase),
                 MenuItem::action("Switch Connection", SwitchConnection),
             ],
         ),

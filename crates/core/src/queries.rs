@@ -70,6 +70,7 @@ pub enum LastItem {
 }
 
 const LAST_ITEM: &str = "last.json";
+const LAST_DATABASE: &str = "database.txt";
 
 impl QueryStore {
     /// `None` also if the file is not readable, because the user can open the item again.
@@ -82,6 +83,16 @@ impl QueryStore {
         let path = self.folder.join(LAST_ITEM);
         let text = serde_json::to_string(item).expect("the item is valid JSON");
         write_private(&path, &text).map_err(|error| file_error(&path, error))
+    }
+
+    /// The database that the user chose, for a connection that does not name one.
+    pub fn last_database(&self) -> Option<String> {
+        std::fs::read_to_string(self.folder.join(LAST_DATABASE)).ok()
+    }
+
+    pub fn save_last_database(&self, name: &str) -> Result<()> {
+        let path = self.folder.join(LAST_DATABASE);
+        write_private(&path, name).map_err(|error| file_error(&path, error))
     }
 
     pub(crate) fn new(folder: PathBuf) -> Self {
@@ -157,7 +168,9 @@ impl QueryStore {
         for id in self.ids()? {
             self.remove(&id)?;
         }
-        _ = std::fs::remove_file(self.folder.join(LAST_ITEM));
+        for name in [LAST_ITEM, LAST_DATABASE] {
+            _ = std::fs::remove_file(self.folder.join(name));
+        }
         // This fails if the folder does not exist, or if it contains other files. Both are correct.
         _ = std::fs::remove_dir(&self.folder);
         Ok(())

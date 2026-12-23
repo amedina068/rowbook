@@ -12,7 +12,7 @@ use tablero_core::{
 };
 use tempfile::TempDir;
 
-use crate::{app::AppView, runtime, workspace::Workspace};
+use crate::{app::AppView, runtime, welcome::Session, workspace::Workspace};
 
 struct Harness {
     folder: TempDir,
@@ -923,4 +923,113 @@ fn a_query_of_an_agent_always_asks_before_it_changes_data(cx: &mut TestAppContex
     assert!(app.summaries().is_empty());
     app.click("cancel");
     assert_eq!(app.names(), ["Ana", "Luis", "Eva"]);
+}
+
+/// The user connects without a database, chooses one, writes a query, and changes to another one.
+#[gpui_kit::test]
+fn a_query_runs_in_the_database_that_the_user_chose(cx: &mut TestAppContext) {
+    let Ok(url) = std::env::var("TABLERO_TEST_MYSQL") else {
+        eprintln!("TABLERO_TEST_MYSQL is not set. The test did not run.");
+        return;
+    };
+    let (mut config, password) = ConnectionConfig::from_url(&url).unwrap();
+    config.database.clear();
+    let id = config.id;
+    let [first, second] = ["a", "b"].map(|name| format!("{name}_{}", id.simple()));
+    let run = |sql: Vec<String>| {
+        let (config, password) = (config.clone(), password.clone());
+        block(async move {
+            let driver = connect(&config, password.as_deref()).await.unwrap();
+            for sql in sql {
+                driver.query(&sql, 1).await.unwrap();
+            }
+        });
+    };
+    let setup = |name: &String| {
+        [
+            format!("create database {name}"),
+            format!("create table {name}.items (id int primary key, name text)"),
+            format!("insert into {name}.items values (1, '{name}')"),
+        ]
+    };
+    run([&first, &second].into_iter().flat_map(setup).collect());
+
+    let mut app = Harness::new(SafeMode::Off, cx);
+    let view = app.app.clone();
+    let start = |app: &mut Harness, last: Option<String>| {
+        let (config, password) = (config.clone(), password.clone());
+        let session = block(Session::open(config, password, last)).ok().unwrap();
+        app.cx
+            .update_window(app.window, |_, window, cx| {
+                view.update(cx, |view, cx| view.open_workspace(session, window, cx));
+            })
+            .unwrap();
+    };
+    start(&mut app, None);
+    app.wait("the databases", |app, cx| {
+        let workspace = app.read(cx).workspace().unwrap();
+        !workspace.read(cx).session().databases.is_empty()
+    });
+    // A list with the tables of all databases looks as if one is open.
+    assert!(app.workspace(|workspace, _, _| workspace.objects().is_empty()));
+    assert!(app.has("Database: Choose a database"));
+
+    let choose = |app: &mut Harness, name: &str| {
+        app.keys("secondary-k");
+        app.type_text(name);
+        app.keys("enter");
+        let name = name.to_string();
+        app.wait("the tables", move |app, cx| {
+            let workspace = app.read(cx).workspace().unwrap();
+            let workspace = workspace.read(cx);
+            workspace.session().config.database == name && !workspace.objects().is_empty()
+        });
+    };
+    choose(&mut app, &first);
+    app.keys("secondary-t");
+    app.type_text("select name from items");
+    // Escape closes the suggestions.
+    app.keys("escape secondary-enter");
+    app.idle();
+    let value = |app: &mut Harness| {
+        app.workspace(|workspace, _, cx| {
+            let tab = workspace.active_query().unwrap();
+            let grid = tab.read(cx).grid().unwrap();
+            grid.read(cx).delegate().text(0, 0)
+        })
+    };
+    assert_eq!(value(&mut app).as_deref(), Some(first.as_str()));
+
+    // The same query stays open, and it uses the new database.
+    choose(&mut app, &second);
+    app.workspace(|workspace, window, cx| {
+        let query = workspace.active_query().unwrap();
+        query.update(cx, |query, cx| query.focus(window, cx));
+    });
+    app.keys("secondary-enter");
+    app.idle();
+    assert_eq!(value(&mut app).as_deref(), Some(second.as_str()));
+
+    // A change that is not saved stays until the user decides.
+    app.open("items");
+    app.select(0, 1);
+    app.focus_table();
+    app.keys("backspace");
+    app.workspace(|workspace, window, cx| workspace.switch_database(first.clone(), window, cx));
+    app.wait("the question", |app, cx| {
+        app.read(cx).workspace().unwrap().read(cx).is_ready()
+    });
+    app.click("cancel");
+    assert_eq!(app.change_count(), 1);
+
+    // The next start opens the last database.
+    let store = ConnectionStore::new(app.folder.path().join("connections.json"));
+    let last = store.queries(id).last_database();
+    assert_eq!(last.as_ref(), Some(&second));
+    start(&mut app, last);
+    let name = app.workspace(|workspace, _, _| workspace.session().config.database.clone());
+    assert_eq!(name, second);
+    run([&first, &second]
+        .map(|name| format!("drop database {name}"))
+        .into());
 }

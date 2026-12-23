@@ -19,6 +19,7 @@ Tablero has three goals:
 - PostgreSQL, MySQL, MariaDB, and SQLite
 - Tables that load more rows when you scroll, with filters and sorting on the server
 - Edit cells, add rows, and delete rows. One transaction saves all the changes.
+- Change to another database of the server at the top of the sidebar
 - SQL editor with suggestions for tables, aliases, and columns
 - Queries that save themselves. Each query is a plain `.sql` file, and its first line is its name.
 - A panel for long text and JSON
@@ -37,6 +38,8 @@ Paste a URL. It can also contain an SSH server:
 postgres://user:password@db.example.com/shop?sslmode=verify-full
 postgres+ssh://deploy@server.example.com/user:password@127.0.0.1/shop
 ```
+
+The database name is optional. Without it, choose a database at the top of the sidebar. Tablero opens the same database the next time.
 
 In the second URL, `127.0.0.1` is the address of the database from the SSH server. You can also select a server from your `~/.ssh/config` in **More options**.
 
@@ -72,7 +75,8 @@ A read-only session cannot stop each function that a server offers. For importan
 | Keys | Action |
 |---|---|
 | `⌘P` | Open a table, or run a command |
-| `⌘T` | New query |
+| `⌘T` | New query. The **SQL** button does the same. |
+| `⌘K` | Switch database |
 | `⌘↵` / `⌘⇧↵` | Run the statement at the cursor / all statements |
 | `⌘F` | Filter. The first filter searches in all columns. |
 | `⌘⇧F` | Search the list of tables and queries. `↓` and `↵` open a result. |

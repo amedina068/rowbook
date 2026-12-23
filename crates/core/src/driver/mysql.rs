@@ -8,10 +8,10 @@ use mysql_async::{
 };
 use tokio::sync::Mutex;
 
-use super::{Driver, Endpoint, NO_STOP, check_affected, group_foreign_keys};
+use super::{Driver, Endpoint, NO_STOP, check_affected, group_foreign_keys, list_databases};
 use crate::{
-    ColumnInfo, ConnectionConfig, DbObject, Dialect, Error, ForeignKey, ObjectKind, Result,
-    ResultSet, SafeMode, TableRef, TlsMode, Value,
+    ColumnInfo, ConnectionConfig, Databases, DbObject, Dialect, Error, ForeignKey, ObjectKind,
+    Result, ResultSet, SafeMode, TableRef, TlsMode, Value,
 };
 
 pub struct MySql {
@@ -179,6 +179,15 @@ impl Driver for MySql {
             Some((number, _)) => format!("MariaDB {number}"),
             None => format!("MySQL {version}"),
         })
+    }
+
+    async fn databases(&self) -> Result<Databases> {
+        let sql = "SELECT schema_name, COALESCE(schema_name = DATABASE(), 0)
+            FROM information_schema.schemata
+            WHERE schema_name = DATABASE() OR schema_name NOT IN
+                ('information_schema', 'mysql', 'performance_schema', 'sys')
+            ORDER BY schema_name";
+        Ok(list_databases(&self.metadata(sql).await?.rows, "1"))
     }
 
     async fn objects(&self) -> Result<Vec<DbObject>> {

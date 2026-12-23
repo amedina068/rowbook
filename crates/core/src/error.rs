@@ -12,6 +12,10 @@ pub enum Error {
         "Tablero cannot reach the server. Make sure that the server runs, and that the host and the port are correct."
     )]
     Unreachable,
+    #[error(
+        "No database is selected. Choose one in the sidebar, or write the table as database.table."
+    )]
+    NoDatabase,
     #[error("There is no file at {0}. Select Choose… to find the database.")]
     NoFile(String),
     /// An error before the first statement. It can contain the address or the user name.
@@ -124,6 +128,8 @@ impl From<mysql_async::Error> for Error {
         match error {
             // ER_QUERY_INTERRUPTED
             mysql_async::Error::Server(server) if server.code == 1317 => Error::Stopped,
+            // ER_NO_DB_ERROR
+            mysql_async::Error::Server(server) if server.code == 1046 => Error::NoDatabase,
             mysql_async::Error::Server(server) => Error::Database(with_lock_hint(server.message)),
             mysql_async::Error::Io(_)
             | mysql_async::Error::Driver(mysql_async::DriverError::ConnectionClosed) => {

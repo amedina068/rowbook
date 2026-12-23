@@ -12,8 +12,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tablero_core::{
-    Connection, ConnectionConfig, ConnectionStore, Dialect, Result, SafeMode, Uuid, connect,
-    secrets,
+    Connection, ConnectionConfig, ConnectionStore, Databases, Dialect, Result, SafeMode, Uuid,
+    connect, secrets,
 };
 
 use crate::{
@@ -32,20 +32,76 @@ pub struct Session {
     /// another table.
     pub turn: Arc<tokio::sync::Mutex<()>>,
     pub version: String,
+    /// The databases of the server. Empty for a file.
+    pub databases: Vec<String>,
+    /// The saved connection names no database, so the user chooses one here.
+    pub chooses_database: bool,
     password: Option<String>,
 }
 
+/// The database that opens first, if the connection names none.
+fn first_database(list: &Databases, last: Option<String>) -> Option<String> {
+    let last = last.filter(|last| list.names.contains(last));
+    let only = match list.names.as_slice() {
+        [only] => Some(only.clone()),
+        _ => None,
+    };
+    last.or(list.current.clone()).or(only)
+}
+
 impl Session {
-    pub async fn open(config: ConnectionConfig, password: Option<String>) -> Result<Self> {
+    /// `last` is the database of the last time.
+    pub async fn open(
+        config: ConnectionConfig,
+        password: Option<String>,
+        last: Option<String>,
+    ) -> Result<Self> {
         let browse = connect(&config, password.as_deref()).await?;
         let version = browse.version().await?;
-        Ok(Self {
+        let list = browse.databases().await?;
+        let is_server = config.dialect != Dialect::Sqlite;
+        let mut session = Self {
+            chooses_database: is_server && config.database.is_empty(),
             config,
             browse,
             turn: Arc::default(),
             version,
+            databases: list.names.clone(),
             password,
+        };
+        if is_server && session.config.name.trim().is_empty() {
+            // The name of the database is not a good title, because the user can change to another.
+            session.config.name = session.config.host.clone();
+        }
+        if !session.chooses_database {
+            return Ok(session);
+        }
+        let first = first_database(&list, last);
+        if first != list.current
+            && let Some(first) = &first
+            && let Ok(session) = session.with_database(first.clone()).await
+        {
+            return Ok(session);
+        }
+        session.config.database = list.current.unwrap_or_default();
+        Ok(session)
+    }
+
+    /// The same server with another database.
+    pub async fn with_database(&self, name: String) -> Result<Self> {
+        let mut config = self.config.clone();
+        config.database = name;
+        Ok(Self {
+            browse: connect(&config, self.password.as_deref()).await?,
+            turn: Arc::default(),
+            config,
+            ..self.clone()
         })
+    }
+
+    /// `true` if the user must choose a database before the tables can appear.
+    pub fn needs_database(&self) -> bool {
+        self.chooses_database && self.config.database.is_empty()
     }
 
     /// Another session on the same database. It opens with its first statement.
@@ -178,6 +234,7 @@ impl Welcome {
         cx: &mut Context<Self>,
     ) {
         let id = config.id;
+        let last = self.store.queries(id).last_database();
         self.connecting = Some(id);
         self.error = None;
         cx.notify();
@@ -197,7 +254,8 @@ impl Welcome {
                 Err(error) => (None, Some(error)),
             };
             let used = password.clone().filter(|text| !text.is_empty());
-            let session = match runtime::run(Session::open(config, used)).await {
+            let saved_config = config.clone();
+            let session = match runtime::run(Session::open(config, used, last)).await {
                 Ok(session) => session,
                 Err(error) => {
                     let mut message = error.to_string();
@@ -213,7 +271,7 @@ impl Welcome {
                 None => Ok(()),
             };
             _ = this.update_in(cx, |this, window, cx| {
-                if let Err(error) = this.store_config(&session.config) {
+                if let Err(error) = this.store_config(&saved_config) {
                     let message = format!("Tablero did not save the connection. {error}");
                     window.push_notification(message, cx);
                 }
@@ -456,5 +514,28 @@ impl Render for Welcome {
                     .overflow_y_scroll()
                     .child(page),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Databases, first_database};
+
+    fn first(current: Option<&str>, names: &[&str], last: Option<&str>) -> Option<String> {
+        let list = Databases {
+            current: current.map(String::from),
+            names: names.iter().map(|name| name.to_string()).collect(),
+        };
+        first_database(&list, last.map(String::from))
+    }
+
+    #[test]
+    fn the_last_database_opens_first() {
+        let names = ["blog", "shop"];
+        assert_eq!(first(None, &names, Some("shop")).as_deref(), Some("shop"));
+        assert_eq!(first(Some("blog"), &names, None).as_deref(), Some("blog"));
+        // The server does not have the last database now, so the user chooses.
+        assert_eq!(first(None, &names, Some("old")), None);
+        assert_eq!(first(None, &["shop"], None).as_deref(), Some("shop"));
     }
 }

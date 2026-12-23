@@ -11,8 +11,8 @@ use rusqlite::{Connection, InterruptHandle, OpenFlags, types::ValueRef};
 
 use super::{Driver, check_affected, group_foreign_keys};
 use crate::{
-    ColumnInfo, ConnectionConfig, DbObject, Error, ForeignKey, ObjectKind, Result, ResultSet,
-    SafeMode, TableRef, Value,
+    ColumnInfo, ConnectionConfig, Databases, DbObject, Error, ForeignKey, ObjectKind, Result,
+    ResultSet, SafeMode, TableRef, Value,
 };
 
 pub struct Sqlite {
@@ -115,6 +115,10 @@ fn run(connection: &Connection, sql: &str, max_rows: usize) -> Result<ResultSet>
 impl Driver for Sqlite {
     async fn version(&self) -> Result<String> {
         Ok(format!("SQLite {}", rusqlite::version()))
+    }
+
+    async fn databases(&self) -> Result<Databases> {
+        Ok(Databases::default())
     }
 
     async fn objects(&self) -> Result<Vec<DbObject>> {
