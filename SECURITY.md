@@ -28,4 +28,4 @@ Only the maintainer can read the report. One person maintains Rowbook, so an ans
 - The permissions of the database user. Rowbook cannot limit a user on the server.
 - The first warning of macOS, because the app does not have an Apple signature yet
 
-[The README](README.md#safety) tells how Rowbook protects your data.
+[The guide](docs/guide/safety.md) tells how Rowbook protects your data.
