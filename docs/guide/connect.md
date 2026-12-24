@@ -1,10 +1,6 @@
 # Connect to a database
 
-Paste a URL, or fill in the form. Rowbook opens PostgreSQL, MySQL, MariaDB, and SQLite.
-
-## Use a URL
-
-Copy the URL from your `.env` file or your hosting provider, and paste it in the form:
+Paste the URL from your `.env` file, and Rowbook fills in the form:
 
 ```
 postgres://user:password@db.example.com/shop
@@ -12,47 +8,43 @@ mysql://user:password@127.0.0.1:3306/shop
 sqlite:///Users/you/shop.db
 ```
 
-Rowbook fills in the fields. The password goes to the macOS Keychain.
+The password goes to the Keychain, not to a file.
 
-## Choose a database
+## Leave out the database name
 
-The database name is optional. Without it, choose a database at the top of the sidebar. To change to another database of the same server, press `⌘K`.
+If the URL has no database, choose one at the top of the sidebar. `⌘K` switches to another database on the same server. Rowbook remembers the last one.
 
-Rowbook opens the same database the next time.
+## SSH
 
-## Connect through SSH
-
-Add `+ssh` to the URL, and put the SSH server first:
+Add `+ssh`, and put the SSH server first:
 
 ```
 postgres+ssh://deploy@server.example.com/user:password@127.0.0.1/shop
 ```
 
-Here, `127.0.0.1` is the address of the database from the SSH server. You can also open **More options**, turn on **Connect through SSH**, and select a server from your `~/.ssh/config`.
+The second address is the one that the SSH server sees, so `127.0.0.1` is the server itself. To choose a host from `~/.ssh/config`, use **More options > Connect through SSH**.
 
-Rowbook signs in to SSH with your keys, not with a password. If the server is new, connect to it one time with `ssh` in a terminal. Then accept its key.
+Rowbook signs in with your SSH keys. It does not support SSH passwords. If you have never connected to the server, run `ssh` one time in a terminal to accept its host key.
 
-## Choose the encryption
+## Encryption
 
-Select **Encryption** in **More options**:
+For a database on the internet, use **Always, verify server**. The PostgreSQL equivalent is `?sslmode=verify-full`.
 
-| Setting | What it does |
-|---|---|
-| **If available** | Uses TLS if the server supports it. Does not examine the certificate. |
-| **Always** | Always uses TLS. Does not examine the certificate. |
-| **Always, verify server** | Always uses TLS. The certificate must be valid for the host. |
-| **Never** | Does not use TLS. |
+| **More options > Encryption** | TLS | Verifies the certificate |
+|---|---|---|
+| **If available** | If the server supports it | No |
+| **Always** | Yes | No |
+| **Always, verify server** | Yes | Yes |
+| **Never** | No | No |
 
-For a database on the internet, use **Always, verify server**. In a PostgreSQL URL, add `?sslmode=verify-full`.
+## Protect production
 
-## Protect a connection
+Set **More options > When SQL changes data** for each connection:
 
-**When SQL changes data** in **More options** has three values:
-
-| Setting | What it does |
+| Setting | Effect |
 |---|---|
 | **Ask before changes** | Asks before SQL changes data. This is the default. |
-| **Read-only** | Refuses all changes. The session on the server is also read-only. |
-| **Run immediately** | Does not ask. It still warns about `UPDATE` and `DELETE` without `WHERE`. |
+| **Read-only** | Refuses changes, and opens a read-only session on the server. |
+| **Run immediately** | Asks only about `UPDATE` and `DELETE` without `WHERE`. |
 
-Give each connection a color, for example red for production. The color is next to the name of the connection.
+Then give production a color, such as red. It stays next to the connection name.

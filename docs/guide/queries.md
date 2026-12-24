@@ -1,31 +1,28 @@
 # Write SQL
 
-Press `⌘T` for a new query. Queries save themselves.
+Press `⌘T` and type. There is no save step: each query is a `.sql` file that Rowbook keeps for you.
 
-## Run a query
+## Run
 
-- `⌘↵` runs the statement at the cursor.
-- `⌘⇧↵` runs all the statements.
+`⌘↵` runs the statement at the cursor. `⌘⇧↵` runs all of them. You can stop a slow query.
 
-While you type, Rowbook suggests tables, aliases, and columns. If a query is slow, you can stop it.
+Rowbook asks before SQL changes data. For a trusted database, [change this setting](connect.md#protect-production). An `UPDATE` or `DELETE` without `WHERE` always gets a warning.
 
-By default, Rowbook asks before SQL changes data. It always warns about `UPDATE` and `DELETE` without `WHERE`.
-
-A result shows a maximum of 10,000 rows. To get all of them, [export the result](import-export.md#export).
+The result shows the first 10,000 rows. For the rest, [export it](import-export.md#export).
 
 ## Name a query
 
-Select the title at the top, type a name, and press `↵`. The name is a comment in the first line:
+Select the title and type a name. Rowbook writes it as a comment in the first line, so the name stays with the file:
 
 ```sql
 -- Late orders
 select * from orders where status = 'new';
 ```
 
-Each query is a plain `.sql` file that only your user account can read. Do not write passwords in a query.
+Only your user account can read these files, but they are plain text. Do not put passwords in them.
 
 ## Find an old query
 
-Press `⌘Y`. The history shows each query that you ran, with its age and its result. If you select one, Rowbook opens it, but it does not run it.
+`⌘Y` opens the history, with the age and the outcome of each query. When you select one, it opens in the editor and does not run.
 
-The history does not keep a statement that sets a password. To remove the history, press `⌘P` and select **Clear the query history…**.
+Statements that set a password stay out of the history. To erase the history, press `⌘P` and select **Clear the query history…**.

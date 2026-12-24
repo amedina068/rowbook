@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import data from '~/data/docs.generated.json'
-useSeo('/changelog', 'Rowbook changelog', 'The changes in each version of Rowbook, the open source database client for macOS.')
+useSeo('/changelog', 'Rowbook changelog', 'What is new in each version of Rowbook, the open source database client for Mac.')
 </script>
 
 <template>
