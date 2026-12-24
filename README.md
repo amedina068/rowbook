@@ -38,7 +38,7 @@ Rowbook has three goals:
 
 You need a Mac with Apple silicon and macOS 12 or later.
 
-1. Download `Rowbook.zip` from the last successful run in [Actions](https://github.com/amedina068/rowbook/actions).
+1. Download `Rowbook.zip` from the latest [release](https://github.com/amedina068/rowbook/releases). If there is no release yet, use the last successful run in [Actions](https://github.com/amedina068/rowbook/actions).
 2. Unzip it, and move **Rowbook** to the Applications folder.
 3. Open it. macOS blocks the app, because it does not have an Apple signature yet.
 4. Open **System Settings > Privacy & Security**, and select **Open Anyway**.
@@ -176,6 +176,10 @@ scripts/test-ssh.sh           # Test the SSH tunnel. This needs sshd.
 ## Design
 
 [docs/PLAN.md](docs/PLAN.md) contains the goals, the architecture, and the next steps.
+
+## Contribute
+
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to report a bug and how to open a pull request. For a security problem, obey [SECURITY.md](SECURITY.md). [CHANGELOG.md](CHANGELOG.md) lists the changes of each version.
 
 ## License
 
