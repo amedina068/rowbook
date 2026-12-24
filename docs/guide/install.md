@@ -9,8 +9,6 @@ Rowbook needs a Mac with Apple silicon and macOS 12 or later.
 3. Open it. macOS blocks the app the first time, because it does not have an Apple signature yet.
 4. Open **System Settings > Privacy & Security**, and select **Open Anyway**.
 
-If there is no release yet, [build the app](#build-from-source) from the source.
-
 ## Make sure that the download is correct
 
 Each release has the file `Rowbook.zip.sha256`. Put it in the same folder as `Rowbook.zip`, and run:
