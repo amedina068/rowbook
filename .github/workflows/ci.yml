@@ -4,7 +4,9 @@ on:
   workflow_call:
   push:
     branches: [main]
+    paths-ignore: &docs [site/**, docs/**, "*.md", .github/workflows/site.yml]
   pull_request:
+    paths-ignore: *docs
 
 permissions:
   contents: read

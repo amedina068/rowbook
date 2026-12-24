@@ -43,98 +43,18 @@ You need a Mac with Apple silicon and macOS 12 or later.
 3. Open it. macOS blocks the app, because it does not have an Apple signature yet.
 4. Open **System Settings > Privacy & Security**, and select **Open Anyway**.
 
-After an update, macOS can ask again for access to the keychain.
+Then paste the URL of a database, for example `postgres://user:password@db.example.com/shop`.
 
-## Connect to a server
+## Guide
 
-Paste a URL. It can also contain an SSH server:
-
-```
-postgres://user:password@db.example.com/shop?sslmode=verify-full
-postgres+ssh://deploy@server.example.com/user:password@127.0.0.1/shop
-```
-
-The database name is optional. Without it, choose a database at the top of the sidebar. Rowbook opens the same database the next time.
-
-In the second URL, `127.0.0.1` is the address of the database from the SSH server. You can also select a server from your `~/.ssh/config` in **More options**.
-
-Rowbook signs in to SSH with your keys, not with a password. If the server is new, connect to it one time with `ssh` in a terminal. Then accept its key.
-
-## Use it with an AI agent
-
-Rowbook contains an [MCP](https://modelcontextprotocol.io) server. No database is shared by default.
-
-1. Select **Connect Claude or ChatGPT** below the list of connections, or in the **File** menu.
-2. Select **Connect** for your app. Then quit that app and open it again.
-3. Turn on each database that you want to share.
-4. Ask, for example, "List my databases in Rowbook".
-
-For Claude Code, select **Copy command** and paste the command in a terminal:
-
-```sh
-claude mcp add --scope user rowbook -- /Applications/Rowbook.app/Contents/MacOS/rowbook mcp
-```
-
-Any other MCP client can start the same program with the argument `mcp`.
-
-The agent can list the tables, describe a table, and run one read-only statement at a time. It cannot change data. It can suggest a query, which appears in your list with the title "Agent: …". The query runs only if you run it, and Rowbook always asks before it changes data.
-
-### Let the agent manage connections
-
-By default, an agent cannot change your list of connections. To permit it, turn on **Let agents manage connections** in the same dialog. Then you can ask, for example, "Add the database of this project to Rowbook".
-
-- The agent can add a connection. It can change or remove only a connection that you share.
-- The agent never sees a password, and it cannot save one. Type the password in Rowbook.
-- A new connection is not shared. Turn it on in the dialog if you want the agent to read it.
-- The agent cannot lower the TLS setting, remove SSH, or stop the question before changes. It also cannot remove a read-only connection.
-- If the agent removes a connection, its settings and queries go to the folder `removed`, next to the settings of Rowbook. If the agent changes the address, a copy of the old settings goes there. The old password is removed.
-
-CAUTION: Before you type a password in a connection that an agent added or changed, read the host.
-
-### What the agent can read
-
-CAUTION: The agent sends the rows that it reads to its own service. Do not share a database with private data if you do not trust this service.
-
-The agent uses the database user of the connection. It can read **every database that this user can read**, not only the one that you selected. A read-only session also cannot stop each function that a server offers. For important data, use a database user that has only the `SELECT` permission.
-
-If you change the server, the user, or the database of a connection, Rowbook stops sharing it. Turn it on again if you want to share the new one.
-
-Any program that runs with your user account can also start `rowbook mcp` or change the settings files of Rowbook. The switches limit agents that use only MCP. They do not limit an agent that can run commands on your computer.
-
-## Safety
-
-- The passwords are in the macOS Keychain. The connection file does not contain them. Each password belongs to one server address, so a changed file cannot send it to a different server.
-- The saved queries are files that only your user account can read. Do not write passwords in a query.
-- The query history is a file that only your user account can read. It does not keep a statement that sets a password. To remove it, use **Clear the query history** in `⌘P`.
-- Each changed row must match exactly one row in the database. If it does not, Rowbook cancels the full transaction.
-- By default, Rowbook asks before SQL changes data. It always warns about `UPDATE` and `DELETE` without `WHERE`.
-- A read-only connection also opens a read-only session on the server.
-- Rowbook has no telemetry. It connects only to your databases.
-
-## Shortcuts
-
-| Keys | Action |
-|---|---|
-| `⌘P` | Open a table, or run a command |
-| `⌘T` | New query. The **SQL** button does the same. |
-| `⌘K` | Switch database |
-| `⌘↵` / `⌘⇧↵` | Run the statement at the cursor / all statements |
-| `⌘F` | Filter. The first filter searches in all columns. |
-| `⌘⇧F` | Search the list of tables and queries. `↓` and `↵` open a result. |
-| `↵` | Edit the cell |
-| `Space` | Show the full value. In this panel, `↵` keeps the text and `⇧↵` adds a line. |
-| `⌘Y` | Find a query that you ran before |
-| `⌘D` | Show the structure of the table, or its rows |
-| `⌘↵` in a table | Go to the row that a foreign key names |
-| `⇧↑` / `⇧↓` | Select more rows |
-| `⌘C` | Copy the cell or the rows |
-| `⌘I` | Add a row |
-| `⌫` | Delete the row, or keep it |
-| `⌘Z` / `⌘⇧Z` | Undo / redo a change |
-| `⌘S` | Review and save |
-| `⇥` / `⇧⇥` in a cell | Keep the text, and go to the next / previous cell |
-| `esc` in a filter | Remove the filters |
-| `⌘[` | Go back to the previous table or query |
+- [Install](docs/guide/install.md)
+- [Connect to a database](docs/guide/connect.md), also through SSH
+- [Read and change tables](docs/guide/tables.md)
+- [Write SQL](docs/guide/queries.md)
+- [Import and export](docs/guide/import-export.md)
+- [Use it with an AI agent](docs/guide/agents.md)
+- [Safety](docs/guide/safety.md)
+- [Keyboard shortcuts](docs/guide/shortcuts.md)
 
 ## Build
 
