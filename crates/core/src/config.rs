@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
-use crate::{Dialect, Error, QueryStore, Result, sql};
+use crate::{Dialect, Error, QueryStore, Result, secrets, sql};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -259,7 +259,16 @@ impl ConnectionConfig {
         if !self.database.is_empty() {
             text.push_str(&format!("/{}", self.database));
         }
+        // The password goes through this server.
+        if let Some(ssh) = &self.ssh {
+            text.push_str(&format!(" via {}", ssh.host));
+        }
         text
+    }
+
+    /// `true` if the two connections open the same database in the same way.
+    pub fn has_same_target(&self, other: &Self) -> bool {
+        secrets::is_same(self, other) && self.database == other.database
     }
 }
 
@@ -305,6 +314,13 @@ fn tls_mode(text: &str) -> Result<TlsMode> {
             )));
         }
     })
+}
+
+const AGENT_SETTINGS: &str = "agents.json";
+
+#[derive(Serialize, Deserialize)]
+struct AgentSettings {
+    manage_connections: bool,
 }
 
 /// The file that contains the saved connections.
@@ -354,14 +370,107 @@ impl ConnectionStore {
         write_private(&self.path, &text).map_err(|error| self.file_error(error))
     }
 
-    /// Lets agents read a connection, or stops them. Returns the new list.
-    pub fn set_agent_access(&self, id: Uuid, on: bool) -> Result<Vec<ConnectionConfig>> {
+    /// Changes the list. A second window or an agent can change it at the same time, so this
+    /// function locks the file and reads it again. Returns the new list.
+    pub fn change(
+        &self,
+        change: impl FnOnce(&mut Vec<ConnectionConfig>),
+    ) -> Result<Vec<ConnectionConfig>> {
+        let path = self.path.with_extension("lock");
+        let lock = || {
+            if let Some(directory) = path.parent() {
+                std::fs::create_dir_all(directory)?;
+            }
+            let file = std::fs::File::create(&path)?;
+            file.lock()?;
+            Ok(file)
+        };
+        // The lock ends when this value goes away.
+        let _lock = lock().map_err(|error| self.file_error(error))?;
         let mut connections = self.load()?;
-        for config in connections.iter_mut().filter(|config| config.id == id) {
-            config.agent_access = on;
-        }
+        change(&mut connections);
         self.save(&connections)?;
         Ok(connections)
+    }
+
+    /// Adds a connection, or replaces the one with the same ID. Returns the new list.
+    ///
+    /// This does not share a database with agents. The user shared one database, so a different
+    /// one needs a new decision.
+    pub fn put(&self, config: &ConnectionConfig) -> Result<Vec<ConnectionConfig>> {
+        self.change(|connections| {
+            let old = connections.iter_mut().find(|item| item.id == config.id);
+            let new = ConnectionConfig {
+                agent_access: old
+                    .as_ref()
+                    .is_some_and(|old| old.agent_access && old.has_same_target(config)),
+                ..config.clone()
+            };
+            match old {
+                Some(old) => *old = new,
+                None => connections.push(new),
+            }
+        })
+    }
+
+    /// Writes a copy of a connection in the folder `removed`, so the user can get it back.
+    /// Returns the new folder of the copy.
+    pub fn keep_copy(&self, config: &ConnectionConfig) -> Result<PathBuf> {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_millis());
+        let folder = self
+            .path
+            .with_file_name("removed")
+            .join(format!("{time}-{}", config.id));
+        let text = serde_json::to_string_pretty(config).expect("the config is valid JSON");
+        write_private(&folder.join("connection.json"), &text)
+            .map_err(|error| self.file_error(error))?;
+        Ok(folder)
+    }
+
+    /// Removes a connection from the list, but keeps a copy of it and its queries.
+    pub fn set_aside(&self, config: &ConnectionConfig) -> Result<PathBuf> {
+        let folder = self.keep_copy(config)?;
+        let queries = self
+            .path
+            .with_file_name("queries")
+            .join(config.id.to_string());
+        match std::fs::rename(queries, folder.join("queries")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(self.file_error(error));
+            }
+            _ => {}
+        }
+        self.change(|connections| connections.retain(|item| item.id != config.id))?;
+        Ok(folder)
+    }
+
+    /// `true` if the user lets agents add, change, and remove connections. A file that is missing
+    /// or damaged gives no permission.
+    pub fn agents_can_manage(&self) -> bool {
+        std::fs::read_to_string(self.path.with_file_name(AGENT_SETTINGS))
+            .ok()
+            .and_then(|text| serde_json::from_str::<AgentSettings>(&text).ok())
+            .is_some_and(|settings| settings.manage_connections)
+    }
+
+    pub fn set_agents_can_manage(&self, on: bool) -> Result<()> {
+        let settings = AgentSettings {
+            manage_connections: on,
+        };
+        let text = serde_json::to_string(&settings).expect("the settings are valid JSON");
+        write_private(&self.path.with_file_name(AGENT_SETTINGS), &text)
+            .map_err(|error| self.file_error(error))
+    }
+
+    /// Lets agents read a connection, or stops them. Returns the new list.
+    pub fn set_agent_access(&self, id: Uuid, on: bool) -> Result<Vec<ConnectionConfig>> {
+        self.change(|connections| {
+            for config in connections.iter_mut().filter(|config| config.id == id) {
+                config.agent_access = on;
+            }
+        })
     }
 
     /// The saved queries of a connection.
@@ -377,7 +486,8 @@ pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(directory) = path.parent() {
         std::fs::create_dir_all(directory)?;
     }
-    let temporary = path.with_extension("new");
+    // Two processes can write at the same time.
+    let temporary = path.with_extension(format!("{}.new", Uuid::new_v4().simple()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -385,8 +495,14 @@ pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    options.open(&temporary)?.write_all(text.as_bytes())?;
-    std::fs::rename(&temporary, path)
+    let result = options
+        .open(&temporary)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -481,6 +597,35 @@ mod tests {
 
         std::fs::write(&store.path, "{").unwrap();
         assert!(matches!(store.load(), Err(Error::InvalidFile { .. })));
+    }
+
+    #[test]
+    fn two_writers_do_not_lose_a_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ConnectionStore::new(directory.path().join("sub/connections.json"));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..10 {
+                        store.put(&ConnectionConfig::new(Dialect::MySql)).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(store.load().unwrap().len(), 80);
+    }
+
+    #[test]
+    fn an_old_copy_does_not_share_a_removed_connection() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ConnectionStore::new(directory.path().join("connections.json"));
+        let mut config = ConnectionConfig::new(Dialect::MySql);
+        config.agent_access = true;
+        assert!(!store.put(&config).unwrap()[0].agent_access);
+        assert!(store.set_agent_access(config.id, true).unwrap()[0].agent_access);
+        assert!(store.put(&config).unwrap()[0].agent_access);
+        config.database = "other".into();
+        assert!(!store.put(&config).unwrap()[0].agent_access);
     }
 
     #[test]
