@@ -1,6 +1,8 @@
 # Use Rowbook with an AI agent
 
-Give Claude, ChatGPT, or any [MCP](https://modelcontextprotocol.io) client read-only access to the connections you choose. Rowbook shares nothing by default.
+Ask Claude or ChatGPT about your data, and skip pasting the schema into a chat. You choose what an agent can read through [MCP](https://modelcontextprotocol.io), and only you can change data.
+
+Rowbook shares nothing by default.
 
 ## Connect Claude or ChatGPT
 

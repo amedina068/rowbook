@@ -1,7 +1,7 @@
 // Adds the Markdown copies, llms.txt, sitemap.xml, and robots.txt to the build.
 import fs from 'node:fs'
 import path from 'node:path'
-import { DEFINITION, ORIGIN, REPO, tasks } from '../content/site.ts'
+import { DEFINITION, ORIGIN, REPO, asks, tasks } from '../content/site.ts'
 
 const root = new URL('..', import.meta.url).pathname
 const out = path.join(root, '.output/public')
@@ -16,7 +16,7 @@ for (const name of ['200.html', '404.html']) fs.rmSync(path.join(out, name), { f
 
 const list = pages.map(p => `- [${p.title}](${ORIGIN}/docs/${p.slug}.md): ${p.description}`).join('\n')
 const intro = `# Rowbook\n\n> ${DEFINITION}\n\nSource code: ${REPO} (Apache-2.0)\n`
-write('index.md', `${intro}\n## Daily tasks\n\n${tasks.map(([what, how, key]) => `- **${what}** (\`${key}\`): ${how}`).join('\n')}\n\n## Docs\n\n${list}\n`)
+write('index.md', `${intro}\n## Ask an agent\n\n${asks.map(([ask, result]) => `- **"${ask}"** ${result}`).join('\n')}\n\n## Daily tasks\n\n${tasks.map(([what, how, key]) => `- **${what}** (\`${key}\`): ${how}`).join('\n')}\n\n## Docs\n\n${list}\n`)
 write('docs.md', `# Rowbook docs\n\n${list}\n`)
 write('changelog.md', changelogSource)
 for (const p of pages) write(`docs/${p.slug}.md`, p.source.replace(/\]\(([\w-]+)\.md/g, `](${ORIGIN}/docs/$1.md`))
