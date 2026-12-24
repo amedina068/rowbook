@@ -18,6 +18,8 @@ pub const TITLE: &str = "Connect Claude or ChatGPT";
 pub struct Connect {
     store: ConnectionStore,
     connections: Vec<ConnectionConfig>,
+    /// Agents can add, change, and remove connections.
+    can_manage: bool,
     agents: Agents,
     /// An agent reads its settings only when it starts.
     changed: Option<Agent>,
@@ -46,6 +48,7 @@ impl Connect {
             Err(error) => (Vec::new(), Some(error.to_string().into())),
         };
         Self {
+            can_manage: store.agents_can_manage(),
             store,
             connections,
             agents,
@@ -74,6 +77,26 @@ impl Connect {
             Err(error) => self.error = Some(error.to_string().into()),
         }
         cx.notify();
+    }
+
+    fn set_can_manage(&mut self, on: bool, cx: &mut Context<Self>) {
+        let result = self.store.set_agents_can_manage(on);
+        self.can_manage = self.store.agents_can_manage();
+        self.error = result.err().map(|error| error.to_string().into());
+        cx.notify();
+    }
+
+    fn manage(&self, cx: &Context<Self>) -> Div {
+        const LABEL: &str = "Let agents manage connections";
+        let details = "They can add connections, and change or remove the shared ones. They never \
+                       see a password, and you choose if a new connection is shared.";
+        Self::row(LABEL, details.into(), None, cx).child(
+            Switch::new("manage-connections")
+                .small()
+                .accessibility_label(LABEL)
+                .checked(self.can_manage)
+                .on_change(cx.listener(|this, on, _, cx| this.set_can_manage(*on, cx))),
+        )
     }
 
     fn row(title: &'static str, details: SharedString, action: Option<Button>, cx: &App) -> Div {
@@ -203,6 +226,8 @@ impl Render for Connect {
                  can only read. To change data, the agent leaves a query in your list, and you \
                  decide if it runs.",
             ))
+            .child(div().h_px().bg(theme.border))
+            .child(self.manage(cx))
             .children(
                 self.error
                     .clone()

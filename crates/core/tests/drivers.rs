@@ -631,7 +631,11 @@ async fn agent(target: Target) {
     input += &call(89, locks(target.config.dialect).0);
     input += &call(90, &sleep);
     let password = target.password.clone();
-    let server = Server::with_passwords(store, Box::new(move |_| Ok(password.clone())));
+    let server = Server::with_passwords(
+        store,
+        Box::new(move |_| Ok(password.clone())),
+        Box::new(|_| Ok(())),
+    );
     let mut output = Vec::new();
     let (mut client, stdin) = tokio::io::duplex(64 * 1024);
     let work = server.serve(tokio::io::BufReader::new(stdin), &mut output);

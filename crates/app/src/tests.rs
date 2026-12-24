@@ -1147,6 +1147,10 @@ fn the_user_shares_a_database_with_an_agent(cx: &mut TestAppContext) {
     assert!(store.load().unwrap()[0].agent_access);
     app.click(format!("share-{id}"));
     assert!(!store.load().unwrap()[0].agent_access);
+    app.click("manage-connections");
+    assert!(store.agents_can_manage());
+    app.click("manage-connections");
+    assert!(!store.agents_can_manage());
     app.click("Claude");
     assert_eq!(agents.status(Agent::Claude), Status::Disconnected);
 }

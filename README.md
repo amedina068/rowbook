@@ -79,6 +79,20 @@ Any other MCP client can start the same program with the argument `mcp`.
 
 The agent can list the tables, describe a table, and run one read-only statement at a time. It cannot change data. It can suggest a query, which appears in your list with the title "Agent: …". The query runs only if you run it, and Rowbook always asks before it changes data.
 
+### Let the agent manage connections
+
+By default, an agent cannot change your list of connections. To permit it, turn on **Let agents manage connections** in the same dialog. Then you can ask, for example, "Add the database of this project to Rowbook".
+
+- The agent can add a connection. It can change or remove only a connection that you share.
+- The agent never sees a password, and it cannot save one. Type the password in Rowbook.
+- A new connection is not shared. Turn it on in the dialog if you want the agent to read it.
+- The agent cannot lower the TLS setting, remove SSH, or stop the question before changes. It also cannot remove a read-only connection.
+- If the agent removes a connection, its settings and queries go to the folder `removed`, next to the settings of Rowbook. If the agent changes the address, a copy of the old settings goes there. The old password is removed.
+
+CAUTION: Before you type a password in a connection that an agent added or changed, read the host.
+
+### What the agent can read
+
 CAUTION: The agent sends the rows that it reads to its own service. Do not share a database with private data if you do not trust this service.
 
 The agent uses the database user of the connection. It can read **every database that this user can read**, not only the one that you selected. A read-only session also cannot stop each function that a server offers. For important data, use a database user that has only the `SELECT` permission.
