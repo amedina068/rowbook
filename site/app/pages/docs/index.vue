@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import data from '~/data/docs.generated.json'
-useSeo('/docs', 'Rowbook docs', 'Set up Rowbook, connect over SSH or TLS, edit rows safely, and give an AI agent read-only access.')
+useSeo('/docs', 'Rowbook docs', 'Set up Rowbook, connect Claude or ChatGPT to your databases, edit rows safely, and write SQL.')
 </script>
 
 <template>

@@ -1,6 +1,8 @@
 # Rowbook
 
-A native Mac client for PostgreSQL, MySQL, MariaDB, and SQLite. Edit rows in place, and read the exact SQL before you save.
+A simple, beautiful, AI-first database GUI for Mac. It opens PostgreSQL, MySQL, MariaDB, and SQLite.
+
+Claude, ChatGPT, and other agents can read the databases that you share. Only you can change the data.
 
 [Site](https://rowbook.amedina.me) · [Docs](https://rowbook.amedina.me/docs) · [Download](https://github.com/amedina068/rowbook/releases/latest)
 
@@ -13,6 +15,13 @@ There are no tabs and no settings page. The sidebar has your tables and queries,
 > Rowbook is at version 0.1. Do not use it as your only tool for important data.
 
 ## Features
+
+**Agents**
+
+- An MCP server with read-only access to the connections that you share
+- One click to connect Claude or ChatGPT
+- An agent can suggest a query. It runs only when you run it.
+- Agents never see a password
 
 **Tables**
 
@@ -35,10 +44,9 @@ There are no tabs and no settings page. The sidebar has your tables and queries,
 - Read-only connections, and a color for each one
 - Passwords in the Keychain
 
-**Files and agents**
+**Files**
 
 - Export to CSV, JSON, or SQL. Import CSV files and dumps from `pg_dump` or `mysqldump`.
-- An MCP server that gives Claude, ChatGPT, and other agents read-only access to the connections that you share
 
 ## Install
 

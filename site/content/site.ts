@@ -1,10 +1,17 @@
 export const HOST = 'rowbook.amedina.me'
 export const ORIGIN = `https://${HOST}`
 export const REPO = 'https://github.com/amedina068/rowbook'
-export const DEFINITION = 'Rowbook is a native Mac client for PostgreSQL, MySQL, MariaDB, and SQLite. Edit rows in place, and read the exact SQL before you save.'
+export const DEFINITION = 'A simple, beautiful, AI-first database GUI for Mac. It opens PostgreSQL, MySQL, MariaDB, and SQLite, and gives your agent read-only access.'
 
 // The order of the docs. Each name is a file in docs/guide of this repository.
-export const guide = ['install', 'connect', 'tables', 'queries', 'import-export', 'agents', 'safety', 'shortcuts']
+export const guide = ['install', 'connect', 'agents', 'tables', 'queries', 'import-export', 'safety', 'shortcuts']
+
+// What a user can ask an agent, and what happens in Rowbook.
+export const asks = [
+  ['Which customers have late orders?', 'It finds the tables, writes the query, and answers with your rows.'],
+  ['What breaks if I drop this column?', 'It reads the indexes and the foreign keys before it answers.'],
+  ['Write the fix for order 4182.', 'The UPDATE lands in your sidebar. You read it, and you run it.'],
+] as const
 
 export const tasks = [
   ['Open a table', 'A few letters of its name are enough.', '⌘P'],

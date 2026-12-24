@@ -53,6 +53,7 @@ code, kbd, pre { font-family: var(--mono); font-size: .88em; }
 .home h2 { font-size: clamp(28px, 3.6vw, 38px); }
 .home section:not(.hero) { margin-top: 120px; }
 
+.intro { margin-top: 16px; }
 .ledger table { width: 100%; border-collapse: collapse; margin: 28px 0 20px; }
 .ledger tr { border-top: 1px solid var(--rule); }
 .ledger tbody tr:last-child { border-bottom: 1px solid var(--rule); }
@@ -71,6 +72,10 @@ kbd { color: var(--ink); background: var(--paper); border: 1px solid var(--rule)
 .agents { background: var(--tint); border-radius: 20px; padding: clamp(28px, 5vw, 56px); }
 .agents p { margin-top: 16px; max-width: 42em; }
 .agents pre { margin: 24px 0 0; }
+.agents dl { margin: 30px 0 34px; border-bottom: 1px solid var(--rule); }
+.agents dl div { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 4px 40px; border-top: 1px solid var(--rule); padding: 16px 0; }
+.agents dt { color: var(--ink); font-weight: 600; }
+.agents dd { margin: 0; }
 
 .facts dl { margin: 28px 0 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 40px; }
 .facts dl div { border-top: 1px solid var(--rule); padding: 18px 0 26px; }
@@ -129,7 +134,7 @@ pre { padding: 14px 16px; margin: 0; overflow-x: auto; line-height: 1.55; }
   /* The full window is too small to read on a phone, so show the part with the changes. */
   .home > picture .shot { aspect-ratio: 4 / 5; object-fit: cover; object-position: 38% 0; }
   .home section:not(.hero) { margin-top: 80px; }
-  .split, .split.flip, .facts dl, .docs { grid-template-columns: minmax(0, 1fr); }
+  .split, .split.flip, .facts dl, .agents dl div, .docs { grid-template-columns: minmax(0, 1fr); }
   .split.flip > div { order: 0; }
   .docs { gap: 28px; margin-top: 8px; }
   .pages { position: static; display: flex; overflow-x: auto; gap: 6px; padding-bottom: 6px; }
