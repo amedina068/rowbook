@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-23
+
+This is the first version. The app does not have an Apple signature yet, so macOS blocks the first start. The [install guide](https://rowbook.amedina.me/docs/install) tells you how to open it.
+
 ### Added
 
 - PostgreSQL, MySQL, MariaDB, and SQLite
@@ -17,4 +21,5 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The
 - SSH servers, TLS with full verification, and passwords in the keychain
 - Read-only access for AI agents through MCP. With your permission, an agent can also manage the connections.
 
-[Unreleased]: https://github.com/amedina068/rowbook/commits/main
+[Unreleased]: https://github.com/amedina068/rowbook/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/amedina068/rowbook/releases/tag/v0.1.0
