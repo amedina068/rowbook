@@ -57,7 +57,7 @@ crates/app    GPUI interface. Its only SQL is COMMIT and ROLLBACK.
 - **A lost session opens again.** Rowbook repeats only its own reads. It never repeats a statement of the user.
 - **Staged changes** use the primary key. A table without a primary key is read-only.
 - **SSH** uses the `ssh` program of the system, so keys, agents, and `~/.ssh/config` work.
-- **MCP** is the same program with the argument `mcp`. It opens its own read-only sessions. It has no path to write data: a suggestion is a saved query.
+- **MCP** is the same program with the argument `mcp`. It opens its own read-only sessions. It has no path to write data: a suggestion is a saved query. If the user permits it, an agent can also manage the list of connections, but not the passwords or the sharing.
 
 ## Version 0.1: read and edit
 
@@ -87,6 +87,7 @@ crates/app    GPUI interface. Its only SQL is COMMIT and ROLLBACK.
 - [x] Color for a connection, for example red for production
 - [x] SSH servers in the URL and from `~/.ssh/config`
 - [x] MCP server, so an agent can read the database. A write needs the approval of the user.
+- [x] An agent can add, change, and remove connections, if the user permits it
 
 ## Version 0.3: distribution
 

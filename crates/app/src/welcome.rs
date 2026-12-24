@@ -129,6 +129,7 @@ pub struct Welcome {
     task: Option<Task<()>>,
     /// Without a focus in the window, the Tab key has no start.
     focus: FocusHandle,
+    _activation: Subscription,
 }
 
 /// `true` if the saved password must get a new place, because the user changed the server.
@@ -158,6 +159,12 @@ impl Welcome {
             Err(error) => (Vec::new(), Some((None, error.to_string().into()))),
         };
         let is_empty = connections.is_empty() && error.is_none();
+        // An agent can change the list while the user is in a different app.
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.reload(cx);
+            }
+        });
         let mut welcome = Self {
             store,
             connections,
@@ -166,6 +173,7 @@ impl Welcome {
             error,
             task: None,
             focus: cx.focus_handle(),
+            _activation: activation,
         };
         welcome.focus.focus(window, cx);
         // The first thing a new user needs is the form.
@@ -173,6 +181,15 @@ impl Welcome {
             welcome.open_form(None, window, cx);
         }
         welcome
+    }
+
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        if let Ok(connections) = self.store.load()
+            && connections != self.connections
+        {
+            self.connections = connections;
+            cx.notify();
+        }
     }
 
     fn open_form(
@@ -216,24 +233,7 @@ impl Welcome {
     }
 
     fn store_config(&mut self, config: &ConnectionConfig) -> Result<()> {
-        // Read the file again, because a second window can change it.
-        let mut connections = self.store.load()?;
-        match connections.iter_mut().find(|item| item.id == config.id) {
-            // Only the dialog for the agents changes this access. The form can have an old value.
-            Some(item) => {
-                // The user shared one database. A different one needs a new decision.
-                let agent_access = item.agent_access
-                    && secrets::is_same(item, config)
-                    && item.database == config.database;
-                *item = ConnectionConfig {
-                    agent_access,
-                    ..config.clone()
-                };
-            }
-            None => connections.push(config.clone()),
-        }
-        self.store.save(&connections)?;
-        self.connections = connections;
+        self.connections = self.store.put(config)?;
         Ok(())
     }
 
@@ -342,9 +342,8 @@ impl Welcome {
 
     fn remove(&mut self, config: ConnectionConfig, cx: &mut Context<Self>) {
         let id = config.id;
-        let result = self.store.load().and_then(|mut connections| {
-            connections.retain(|item| item.id != id);
-            self.store.save(&connections)?;
+        let list = self.store.change(|list| list.retain(|item| item.id != id));
+        let result = list.and_then(|connections| {
             self.store.queries(id).remove_all()?;
             Ok(connections)
         });

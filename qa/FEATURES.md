@@ -117,7 +117,10 @@ On Linux, use `Ctrl` where this file says `⌘`. The demo database is a shop wit
 
 1. Go back to the list of connections. Select **Connect Claude or ChatGPT**, and turn on the switch of a connection.
 2. Run the app with `ROWBOOK_CONFIG_DIR=<config>` and the argument `mcp`. It speaks JSON-RPC on stdin and stdout.
-3. The tools are `list_connections`, `list_tables`, `describe_table`, `run_query`, and `suggest_query`.
+3. The tools are `list_connections`, `list_tables`, `describe_table`, `run_query`, `suggest_query`, `add_connection`, `update_connection`, and `remove_connection`.
 4. `run_query` reads rows, and it refuses each change.
 5. `suggest_query` adds a query to the list in the app. The query does not run.
 6. Turn off the agent access. The next call fails.
+7. Call `add_connection`. It fails until you turn on **Let agents manage connections**. Then the new connection is in the list, and it is not shared.
+8. Change the host of a shared connection with `update_connection`. The sharing stops.
+9. Call `remove_connection`. The connection goes to the folder `removed` in the folder of the settings.
