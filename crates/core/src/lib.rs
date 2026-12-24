@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod changes;
 pub mod config;
+pub mod conflicts;
 pub mod driver;
 pub mod error;
 pub mod export;
@@ -21,6 +22,7 @@ pub use changes::{ChangeSet, NewValue};
 pub use config::{
     ConnectionColor, ConnectionConfig, ConnectionStore, SafeMode, SshConfig, TlsMode,
 };
+pub use conflicts::{Conflict, ConflictCell, RowCheck};
 pub use driver::{Connection, connect};
 pub use error::{Error, Result};
 pub use filter::{Filter, FilterOp, Sort, TableQuery};

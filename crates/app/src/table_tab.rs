@@ -25,8 +25,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rowbook_core::{
-    ChangeSet, ColumnInfo, Connection, DbObject, Error, Filter, FilterOp, ForeignKey, NewValue,
-    ObjectKind, ResultSet, SafeMode, Sort, TableQuery, TableRef, Value, export::FileFormat,
+    ChangeSet, ColumnInfo, Conflict, Connection, DbObject, Error, Filter, FilterOp, ForeignKey,
+    NewValue, ObjectKind, ResultSet, RowCheck, SafeMode, Sort, TableQuery, TableRef, Value,
+    export::FileFormat,
 };
 
 use filters::{FilterRow, Target};
@@ -856,8 +857,9 @@ impl TableTab {
         let statements = grid
             .changes
             .statements(dialect, table, &grid.info, &grid.rows);
-        let statements = match statements {
-            Ok(statements) => statements,
+        let checks = grid.changes.checks(dialect, table, &grid.info, &grid.rows);
+        let (statements, checks) = match statements.and_then(|sql| Ok((sql, checks?))) {
+            Ok(save) => save,
             Err(error) => return window.push_notification(error.to_string(), cx),
         };
         let this = cx.entity();
@@ -873,23 +875,37 @@ impl TableTab {
             button: "Save",
         };
         dialogs::confirm_sql(review, window, cx, move |window, cx| {
-            this.update(cx, |this, cx| this.commit(statements, window, cx));
+            this.update(cx, |this, cx| this.commit(checks, statements, window, cx));
         });
     }
 
-    fn commit(&mut self, statements: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Runs the statements if no row of `checks` has a conflict.
+    fn commit(
+        &mut self,
+        checks: Vec<RowCheck>,
+        statements: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.saving = true;
         cx.notify();
         let driver = self.session.browse.clone();
-        let work = runtime::run(async move { driver.commit(&statements).await });
+        let work = runtime::run(async move {
+            let result = driver.commit(&checks, &statements).await;
+            (result, statements)
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let result = work.await;
+            let (result, statements) = work.await;
             _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     // `saving` stays on until the new rows are in the grid.
                     Ok(()) => {
                         this.forget_count();
                         this.reload(window, cx);
+                    }
+                    Err(Error::Conflicts(conflicts)) => {
+                        this.saving = false;
+                        this.resolve(conflicts, statements, window, cx);
                     }
                     // The changes stay in the grid, so the user can correct them.
                     Err(error) => {
@@ -906,6 +922,33 @@ impl TableTab {
             });
         })
         .detach();
+    }
+
+    /// Another program changed the same rows. The grid gets the current values below the changes of
+    /// the user, so an undo shows them, and the next save compares with them.
+    fn resolve(
+        &mut self,
+        conflicts: Vec<Conflict>,
+        statements: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_grid(cx, |grid| {
+            for conflict in &conflicts {
+                for cell in &conflict.cells {
+                    grid.rows[conflict.row][cell.column] = cell.current.clone();
+                }
+            }
+        });
+        self.update_panel(window, cx);
+        let this = cx.entity();
+        let table = &self.object.table.name;
+        dialogs::confirm_overwrite(table, &conflicts, window, cx, move |window, cx| {
+            // The user saw the values and decided, so there are no more checks.
+            this.update(cx, |this, cx| {
+                this.commit(Vec::new(), statements, window, cx);
+            });
+        });
     }
 
     // Pages

@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The
 
 ## [Unreleased]
 
+### Added
+
+- If another program changed the same row while you edited it, a save stops and shows both values. Before, the save replaced the other value without a message.
+
 ## [0.1.0] - 2026-12-23
 
 This is the first version. The app does not have an Apple signature yet, so macOS blocks the first start. The [install guide](https://rowbook.amedina.me/docs/install) tells you how to open it.

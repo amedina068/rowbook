@@ -7,12 +7,12 @@ use std::{
 };
 
 use async_trait::async_trait;
-use rusqlite::{Connection, InterruptHandle, OpenFlags, types::ValueRef};
+use rusqlite::{Connection, InterruptHandle, OpenFlags, TransactionBehavior, types::ValueRef};
 
-use super::{Driver, check_affected, group_foreign_keys, group_indexes};
+use super::{Conflicts, Driver, check_affected, group_foreign_keys, group_indexes};
 use crate::{
     ColumnInfo, ConnectionConfig, Databases, DbObject, Error, ForeignKey, IndexInfo, ObjectKind,
-    Result, ResultSet, SafeMode, TableRef, Value, export::FileWriter, sql,
+    Result, ResultSet, RowCheck, SafeMode, TableRef, Value, export::FileWriter, sql,
 };
 
 pub struct Sqlite {
@@ -251,11 +251,18 @@ impl Driver for Sqlite {
         .await
     }
 
-    async fn commit(&self, statements: &[String]) -> Result<()> {
-        let statements = statements.to_vec();
+    async fn commit(&self, checks: &[RowCheck], statements: &[String]) -> Result<()> {
+        let (checks, statements) = (checks.to_vec(), statements.to_vec());
         self.with(move |connection| {
             // The transaction does a rollback if this function returns before `commit`.
-            let transaction = connection.transaction()?;
+            // It takes the write lock first, so no other program can write after the checks.
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut conflicts = Conflicts::default();
+            for check in &checks {
+                conflicts.add(check, run(&transaction, &check.sql, 1)?)?;
+            }
+            conflicts.finish()?;
             for statement in &statements {
                 // `execute` does not count the rows that triggers change.
                 let affected = transaction

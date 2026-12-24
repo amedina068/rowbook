@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{ColumnInfo, Dialect, Error, Result, TableRef, Value};
+use crate::{ColumnInfo, Dialect, Result, TableRef, Value, conflicts::row_filter};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewValue {
@@ -12,6 +12,15 @@ pub enum NewValue {
 }
 
 impl NewValue {
+    /// `true` if a value of the database is already equal to this one.
+    pub fn is_same(&self, value: &Value) -> bool {
+        match (value, self) {
+            (Value::Null, NewValue::Null) => true,
+            (Value::Text(old) | Value::Number(old), NewValue::Text(new)) => old == new,
+            _ => false,
+        }
+    }
+
     fn literal(&self, dialect: Dialect) -> Result<String> {
         match self {
             NewValue::Null => Ok("NULL".into()),
@@ -93,6 +102,18 @@ impl ChangeSet {
         self.state.inserts.len()
     }
 
+    pub(crate) fn deleted_rows(&self) -> impl Iterator<Item = usize> {
+        self.state.deletes.iter().copied()
+    }
+
+    /// The changed cells of each loaded row that stays in the table.
+    pub(crate) fn updated_rows(&self) -> impl Iterator<Item = (usize, &BTreeMap<usize, NewValue>)> {
+        let updates = self.state.updates.iter();
+        updates
+            .filter(|(row, _)| !self.state.deletes.contains(row))
+            .map(|(row, cells)| (*row, cells))
+    }
+
     pub fn is_deleted(&self, row: usize) -> bool {
         self.state.deletes.contains(&row)
     }
@@ -123,11 +144,7 @@ impl ChangeSet {
                 }
             }
             None => {
-                let same = match (&rows[row][column], &value) {
-                    (Value::Null, NewValue::Null) => true,
-                    (Value::Text(old) | Value::Number(old), NewValue::Text(new)) => old == new,
-                    _ => false,
-                };
+                let same = value.is_same(&rows[row][column]);
                 let cells = state.updates.entry(row).or_default();
                 if same {
                     cells.remove(&column);
@@ -205,30 +222,13 @@ impl ChangeSet {
     ) -> Result<Vec<String>> {
         let target = table.quoted(dialect);
         let ident = |column: usize| dialect.quote_ident(&columns[column].name);
-        let row_filter = |row: usize| -> Result<String> {
-            let mut parts = Vec::new();
-            for (index, _) in columns.iter().enumerate().filter(|(_, c)| c.is_key()) {
-                let value = &rows[row][index];
-                parts.push(match value {
-                    // SQLite permits NULL in a primary key.
-                    Value::Null => format!("{} IS NULL", ident(index)),
-                    _ => format!("{} = {}", ident(index), value.literal(dialect)?),
-                });
-            }
-            if parts.is_empty() {
-                return Err(Error::NoPrimaryKey(table.name.clone()));
-            }
-            Ok(parts.join(" AND "))
-        };
+        let row_filter = |row: usize| row_filter(dialect, table, columns, &rows[row]);
 
         let mut statements = Vec::new();
-        for &row in &self.state.deletes {
+        for row in self.deleted_rows() {
             statements.push(format!("DELETE FROM {target} WHERE {}", row_filter(row)?));
         }
-        for (&row, cells) in &self.state.updates {
-            if self.state.deletes.contains(&row) {
-                continue;
-            }
+        for (row, cells) in self.updated_rows() {
             let mut sets = Vec::new();
             for (&column, value) in cells {
                 let value = match (value, dialect) {
@@ -278,6 +278,7 @@ impl ChangeSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
 
     fn columns() -> Vec<ColumnInfo> {
         [("id", Some(1)), ("name", None)]

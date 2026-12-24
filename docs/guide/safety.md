@@ -6,6 +6,7 @@ Rowbook has no account and no telemetry. It connects only to your databases.
 
 - Edits in a table stay on your Mac until you read the SQL and save.
 - One transaction saves them. If a changed row does not match exactly one row in the database, Rowbook cancels the transaction.
+- If another program changed the same cell while you edited, Rowbook stops and shows both values.
 - Rowbook asks before SQL changes data, unless you turn this off for a connection. An `UPDATE` or `DELETE` without `WHERE` always gets a warning.
 - A read-only connection is also read-only on the server.
 

@@ -334,6 +334,51 @@ fn a_failed_save_changes_nothing_and_keeps_the_edits(cx: &mut TestAppContext) {
     assert!(!has_error);
 }
 
+/// Stages the name Zoe for Ana. Then another program writes the name Ada.
+fn conflict(cx: &mut TestAppContext) -> Harness {
+    let mut app = Harness::new(SafeMode::ConfirmWrites, cx);
+    app.open("people");
+    app.select(0, 1);
+    app.keys("enter secondary-a");
+    app.type_text("Zoe");
+    app.keys("enter");
+    app.stored("update people set name = 'Ada' where id = 1");
+    app.keys("secondary-s");
+    app.click("ok");
+    app.idle();
+    assert_eq!(app.names(), ["Ada", "Luis", "Eva"]);
+    assert_eq!(app.change_count(), 1);
+    assert!(app.has("Keep editing"));
+    app
+}
+
+#[gpui_kit::test]
+fn a_save_does_not_replace_the_change_of_another_program(cx: &mut TestAppContext) {
+    let mut app = conflict(cx);
+    app.click("cancel");
+    // The current value is below the change, so a discard shows it.
+    app.click("discard");
+    let name = app.workspace(|workspace, _, cx| {
+        let table = workspace.active_table().unwrap().read(cx);
+        table.grid().read(cx).delegate().text(0, 1)
+    });
+    assert_eq!(name.as_deref(), Some("Ada"));
+    // The user saw the value of the other program, so the next save works.
+    app.keys("secondary-z secondary-s");
+    app.click("ok");
+    app.idle();
+    assert_eq!(app.names(), ["Zoe", "Luis", "Eva"]);
+}
+
+#[gpui_kit::test]
+fn the_user_can_replace_the_change_of_another_program(cx: &mut TestAppContext) {
+    let mut app = conflict(cx);
+    app.click("ok");
+    app.idle();
+    assert_eq!(app.names(), ["Zoe", "Luis", "Eva"]);
+    assert_eq!(app.change_count(), 0);
+}
+
 #[gpui_kit::test]
 fn an_edit_keeps_line_breaks(cx: &mut TestAppContext) {
     let mut app = Harness::new(SafeMode::Off, cx);

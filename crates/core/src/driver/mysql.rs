@@ -9,11 +9,13 @@ use mysql_async::{
 use tokio::sync::Mutex;
 
 use super::{
-    Driver, Endpoint, NO_STOP, check_affected, group_foreign_keys, group_indexes, list_databases,
+    Conflicts, Driver, Endpoint, NO_STOP, check_affected, group_foreign_keys, group_indexes,
+    list_databases,
 };
 use crate::{
     ColumnInfo, ConnectionConfig, Databases, DbObject, Dialect, Error, ForeignKey, IndexInfo,
-    ObjectKind, Result, ResultSet, SafeMode, TableRef, TlsMode, Value, export::FileWriter,
+    ObjectKind, Result, ResultSet, RowCheck, SafeMode, TableRef, TlsMode, Value,
+    export::FileWriter,
 };
 
 pub struct MySql {
@@ -354,27 +356,35 @@ impl Driver for MySql {
         }
     }
 
-    async fn commit(&self, statements: &[String]) -> Result<()> {
+    async fn commit(&self, checks: &[RowCheck], statements: &[String]) -> Result<()> {
         let mut connection = self.connection.lock().await;
         // If another session has a lock on a row, an error is better than an app that waits.
         connection
             .query_drop("SET SESSION innodb_lock_wait_timeout = 5, lock_wait_timeout = 5")
             .await?;
         connection.query_drop("START TRANSACTION").await?;
-        for statement in statements {
-            let result = match connection.query_drop(statement).await {
-                Ok(()) => check_affected(connection.affected_rows(), statement),
-                Err(error) => Err(Error::from(error).in_statement(statement)),
-            };
-            if let Err(error) = result {
-                // If the connection is lost, the server does the rollback.
-                let rollback = connection.query_drop("ROLLBACK").await;
-                // The server warns if a table, for example with MyISAM, ignores the rollback.
-                if rollback.is_ok() && connection.get_warnings() > 0 {
-                    return Err(Error::PartialCommit(error.to_string()));
-                }
-                return Err(error);
+        let result: Result<()> = async {
+            let mut conflicts = Conflicts::default();
+            for check in checks {
+                conflicts.add(check, run(&mut connection, &check.sql, 1, NO_STOP).await?)?;
             }
+            conflicts.finish()?;
+            for statement in statements {
+                let result = connection.query_drop(statement).await;
+                result.map_err(|error| Error::from(error).in_statement(statement))?;
+                check_affected(connection.affected_rows(), statement)?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            // If the connection is lost, the server does the rollback.
+            let rollback = connection.query_drop("ROLLBACK").await;
+            // The server warns if a table, for example with MyISAM, ignores the rollback.
+            if rollback.is_ok() && connection.get_warnings() > 0 {
+                return Err(Error::PartialCommit(error.to_string()));
+            }
+            return Err(error);
         }
         match connection.query_drop("COMMIT").await.map_err(Error::from) {
             Err(Error::ConnectionLost) => Err(Error::UnknownCommit),

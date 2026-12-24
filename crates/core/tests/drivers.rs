@@ -122,7 +122,7 @@ async fn contract(target: Target) {
     let statements = changes
         .statements(dialect, &table, &columns, &rows)
         .unwrap();
-    db.commit(&statements).await.unwrap();
+    db.commit(&[], &statements).await.unwrap();
     let after = read(&TableQuery::new(table.clone())).await.rows;
     let shown: Vec<_> = after
         .iter()
@@ -137,9 +137,65 @@ async fn contract(target: Target) {
         ]
     );
 
+    // Another program changes the rows after the user loaded them.
+    let quoted_table = table.quoted(dialect);
+    let mut stale = ChangeSet::default();
+    stale.set(0, 2, text("77"), &after);
+    stale.toggle_delete(&[1], after.len());
+    let save = |changes: &ChangeSet| {
+        (
+            changes.checks(dialect, &table, &columns, &after).unwrap(),
+            changes
+                .statements(dialect, &table, &columns, &after)
+                .unwrap(),
+        )
+    };
+    let (checks, sql) = save(&stale);
+    for change in ["age = 31 WHERE id = 1", "name = 'Ben' WHERE id = 2"] {
+        let change = format!("UPDATE {quoted_table} SET {change}");
+        db.query(&change, 1).await.unwrap();
+    }
+    let changed = read(&TableQuery::new(table.clone())).await.rows;
+    let Err(Error::Conflicts(conflicts)) = db.commit(&checks, &sql).await else {
+        panic!("the save must find the conflicts");
+    };
+    let found: Vec<_> = conflicts
+        .iter()
+        .flat_map(|row| row.cells.iter().map(move |cell| (row.row, cell)))
+        .map(|(row, cell)| (row, cell.name.as_str(), cell.current.display().unwrap()))
+        .collect();
+    assert_eq!(
+        found,
+        [(1, "name", "Ben".to_string()), (0, "age", "31".to_string())]
+    );
+    assert_eq!(read(&TableQuery::new(table.clone())).await.rows, changed);
+
+    // A change of a different cell, or the same change, is not a conflict.
+    let mut free = ChangeSet::default();
+    free.set(0, 2, text("31"), &after);
+    free.set(1, 2, text("42"), &after);
+    let (checks, sql) = save(&free);
+    db.commit(&checks, &sql).await.unwrap();
+
+    // A row that is gone stops the save.
+    let mut gone = ChangeSet::default();
+    gone.set(1, 2, text("43"), &after);
+    let (checks, sql) = save(&gone);
+    let hide = format!("UPDATE {quoted_table} SET id = 500 WHERE id = 2");
+    db.query(&hide, 1).await.unwrap();
+    let result = db.commit(&checks, &sql).await;
+    assert!(matches!(result, Err(Error::RowGone(_))), "{result:?}");
+    for reset in [
+        "id = 2, name = 'none', age = 41 WHERE id = 500",
+        "age = 30 WHERE id = 1",
+    ] {
+        let reset = format!("UPDATE {quoted_table} SET {reset}");
+        db.query(&reset, 1).await.unwrap();
+    }
+
     // An UPDATE that changes no value is not an error.
     let same = format!("UPDATE {} SET age = 41 WHERE id = 2", table.quoted(dialect));
-    db.commit(std::slice::from_ref(&same)).await.unwrap();
+    db.commit(&[], std::slice::from_ref(&same)).await.unwrap();
 
     // A commit that fails has no effect.
     let change = format!("UPDATE {} SET age = 99 WHERE id = 1", table.quoted(dialect));
@@ -149,10 +205,10 @@ async fn contract(target: Target) {
     );
     let many = format!("UPDATE {} SET age = 99", table.quoted(dialect));
     for bad in [missing, many] {
-        let result = db.commit(&[change.clone(), bad]).await;
+        let result = db.commit(&[], &[change.clone(), bad]).await;
         assert!(matches!(result, Err(Error::UnexpectedRowCount { .. })));
     }
-    assert!(db.commit(&[change, "not sql".into()]).await.is_err());
+    assert!(db.commit(&[], &[change, "not sql".into()]).await.is_err());
     assert_eq!(read(&TableQuery::new(table.clone())).await.rows, after);
 
     // The row limit
@@ -748,7 +804,7 @@ async fn mysql_types(target: Target) {
     let statements = changes
         .statements(Dialect::MySql, &query.table, &columns, &rows)
         .unwrap();
-    db.commit(&statements).await.unwrap();
+    db.commit(&[], &statements).await.unwrap();
     let rows = db.query(&sql, 9).await.unwrap().rows;
     assert_eq!(rows[0][1], Value::Number("0".into()));
     assert_eq!(rows[1][2], Value::Number("7".into()));
