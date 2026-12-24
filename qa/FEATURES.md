@@ -48,6 +48,8 @@ On Linux, use `Ctrl` where this file says `⌘`. The demo database is a shop wit
 3. Press `⌘S`. The app shows the SQL. Select **Save**. The rows load again with the new values.
 4. Change a value and close the window. The app asks before it loses the change.
 5. Open `logs`. It has no primary key, so it is read-only, and the app says so.
+6. Change a cell and do not save it. Change the same cell with another program, for example `sqlite3`. Press `⌘S` and select **Save**. The app shows both values and saves nothing.
+7. Select **Keep editing** and undo the change. The cell shows the value of the other program.
 
 ## F-06 Full value
 

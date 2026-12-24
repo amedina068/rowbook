@@ -6,7 +6,7 @@ use gpui_kit::component::{
     ActiveTheme as _, WindowExt as _, button::ButtonVariant, h_flex, v_flex,
 };
 use gpui_kit::*;
-use rowbook_core::ConnectionConfig;
+use rowbook_core::{Conflict, ConnectionConfig, NewValue, Value};
 
 use crate::ui::color_mark;
 
@@ -87,6 +87,99 @@ pub fn confirm_sql(
             .on_ok(move |_, window, cx| {
                 if let Some(run) = run.take() {
                     run(window, cx);
+                }
+                true
+            })
+    });
+}
+
+/// The number of cells that the dialog about conflicts shows.
+const MAX_CONFLICTS: usize = 20;
+
+/// Shows the values that another program wrote, and asks before a save replaces them.
+pub fn confirm_overwrite(
+    table: &str,
+    conflicts: &[Conflict],
+    window: &mut Window,
+    cx: &mut App,
+    overwrite: impl FnOnce(&mut Window, &mut App) + 'static,
+) {
+    let value = |value: &Value| value.display().map_or("NULL".into(), |text| short(&text));
+    let total = conflicts.iter().map(|row| row.cells.len()).sum::<usize>();
+    let cells = conflicts
+        .iter()
+        .flat_map(|row| row.cells.iter().map(move |cell| (row, cell)));
+    let lines: Vec<(SharedString, SharedString, SharedString)> = cells
+        .take(MAX_CONFLICTS)
+        .map(|(row, cell)| {
+            let (label, own) = match &cell.new {
+                Some(NewValue::Text(text)) => ("Yours", short(text)),
+                Some(NewValue::Null) => ("Yours", "NULL".into()),
+                Some(NewValue::Default) => ("Yours", "DEFAULT".into()),
+                None => ("Before", value(&cell.old)),
+            };
+            let delete = if cell.new.is_none() {
+                " · you delete this row"
+            } else {
+                ""
+            };
+            (
+                format!("{} · {}{delete}", short(&row.key), cell.name).into(),
+                format!("Now: {}", value(&cell.current)).into(),
+                format!("{label}: {own}").into(),
+            )
+        })
+        .collect();
+    let more = total - lines.len();
+    let title = SharedString::from(format!("{} changed while you edited", short(table)));
+    let overwrite = Rc::new(Cell::new(Some(overwrite)));
+    window.open_alert_dialog(cx, move |alert, _, cx| {
+        let overwrite = overwrite.clone();
+        let theme = cx.theme();
+        let list = lines.iter().map(|(place, now, own)| {
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child(place.clone()),
+                )
+                .child(now.clone())
+                .child(own.clone())
+        });
+        let body = v_flex()
+            .w_full()
+            .pt_1()
+            .gap_3()
+            .child(div().text_sm().child(
+                "Nothing was saved. Another program changed these values after you loaded them.",
+            ))
+            .child(
+                v_flex()
+                    .id("conflicts")
+                    .w_full()
+                    .max_h_64()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .gap_3()
+                    .rounded(theme.radius)
+                    .bg(theme.muted)
+                    .text_sm()
+                    .text_color(theme.foreground)
+                    .children(list)
+                    .children((more > 0).then(|| format!("And {more} more"))),
+            );
+        alert
+            .width(px(560.))
+            .title(title.clone())
+            .description(body)
+            .show_cancel(true)
+            .cancel_text("Keep editing")
+            .ok_text("Overwrite")
+            .ok_variant(ButtonVariant::Danger)
+            .on_ok(move |_, window, cx| {
+                if let Some(overwrite) = overwrite.take() {
+                    overwrite(window, cx);
                 }
                 true
             })

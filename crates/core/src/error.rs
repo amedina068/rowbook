@@ -1,3 +1,5 @@
+use crate::Conflict;
+
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 #[derive(Debug, thiserror::Error)]
@@ -56,6 +58,13 @@ pub enum Error {
         "The statement changed {actual} rows, but it must change exactly 1. Rowbook rolled back all changes.\n{statement}"
     )]
     UnexpectedRowCount { actual: u64, statement: String },
+    /// Another program changed values that the user also changed.
+    #[error("Another program changed the same rows after you loaded them.")]
+    Conflicts(Vec<Conflict>),
+    #[error(
+        "The row with {0} is not in the table any more. Undo your change of this row, or discard all changes."
+    )]
+    RowGone(String),
     #[error("The keychain returned an error. {0}")]
     Keychain(String),
     #[error("{path}: {source}")]

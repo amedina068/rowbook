@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use crate::{
-    ColumnInfo, ConnectionConfig, Databases, DbObject, Dialect, Error, ForeignKey, IndexInfo,
-    Result, ResultSet, SafeMode, TableRef, Value,
+    ColumnInfo, Conflict, ConnectionConfig, Databases, DbObject, Dialect, Error, ForeignKey,
+    IndexInfo, Result, ResultSet, RowCheck, SafeMode, TableRef, Value,
     export::{FileWriter, Progress},
     import::{CsvImport, SqlImport},
     sql,
@@ -58,7 +58,9 @@ pub(crate) trait Driver: Send + Sync {
     /// Runs one query and writes all its rows. Returns the number of rows.
     async fn export(&self, sql: &str, out: FileWriter) -> Result<u64>;
 
-    async fn commit(&self, statements: &[String]) -> Result<()>;
+    /// Reads the rows of `checks` again, and stops if one has a conflict. Then runs the statements
+    /// in the same transaction.
+    async fn commit(&self, checks: &[RowCheck], statements: &[String]) -> Result<()>;
 
     /// `true` if the last statement left a transaction open. `None` if the server does not say it.
     fn in_transaction(&self) -> Option<bool>;
@@ -346,12 +348,13 @@ impl Connection {
     }
 
     /// Runs all statements in one transaction. Each one must change exactly one row. If one
-    /// statement fails, no statement has an effect.
-    pub async fn commit(&self, statements: &[String]) -> Result<()> {
+    /// statement fails, no statement has an effect. If a row of `checks` has other values now, the
+    /// result is `Error::Conflicts`. Without checks, the statements replace the other values.
+    pub async fn commit(&self, checks: &[RowCheck], statements: &[String]) -> Result<()> {
         let _running = self.start();
         let session = self.live_session().await?;
         self.committing.store(true, Ordering::SeqCst);
-        let result = session.commit(statements).await;
+        let result = session.commit(checks, statements).await;
         self.committing.store(false, Ordering::SeqCst);
         self.check(result).await
     }
@@ -402,6 +405,24 @@ async fn open(config: &ConnectionConfig, password: Option<&str>) -> Result<Arc<d
     tokio::time::timeout(CONNECT_TIMEOUT, open)
         .await
         .map_err(|_| Error::Timeout(CONNECT_TIMEOUT.as_secs()))?
+}
+
+/// Collects all the conflicts, so the user can decide one time.
+#[derive(Default)]
+struct Conflicts(Vec<Conflict>);
+
+impl Conflicts {
+    fn add(&mut self, check: &RowCheck, result: ResultSet) -> Result<()> {
+        self.0.extend(check.compare(result.rows)?);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        match self.0.is_empty() {
+            true => Ok(()),
+            false => Err(Error::Conflicts(self.0)),
+        }
+    }
 }
 
 fn check_affected(actual: u64, statement: &str) -> Result<()> {

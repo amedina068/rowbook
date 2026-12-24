@@ -55,7 +55,7 @@ crates/app    GPUI interface. Its only SQL is COMMIT and ROLLBACK.
 - **Text protocol.** The drivers read all values as text from the server. As a result, a new or unusual type always shows correctly.
 - **More than one session for each connection.** One session reads the tables and saves changes. Each query has its own session, so a slow query or an open transaction does not affect other work. A session opens when it is necessary.
 - **A lost session opens again.** Rowbook repeats only its own reads. It never repeats a statement of the user.
-- **Staged changes** use the primary key. A table without a primary key is read-only.
+- **Staged changes** use the primary key. A save reads the changed rows again in its transaction, and compares their text with the loaded text. PostgreSQL has no lock between the read and the statement for a deleted row, because the lock needs the `UPDATE` permission. A table without a primary key is read-only.
 - **SSH** uses the `ssh` program of the system, so keys, agents, and `~/.ssh/config` work.
 - **MCP** is the same program with the argument `mcp`. It opens its own read-only sessions. It has no path to write data: a suggestion is a saved query. If the user permits it, an agent can also manage the list of connections, but not the passwords or the sharing.
 

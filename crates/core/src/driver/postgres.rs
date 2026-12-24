@@ -11,11 +11,12 @@ use tokio_postgres::{CancelToken, Client, SimpleQueryMessage, config::SslMode, e
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use super::{
-    Driver, Endpoint, NO_STOP, check_affected, group_foreign_keys, group_indexes, list_databases,
+    Conflicts, Driver, Endpoint, NO_STOP, check_affected, group_foreign_keys, group_indexes,
+    list_databases,
 };
 use crate::{
     ColumnInfo, ConnectionConfig, Databases, DbObject, Dialect, Error, ForeignKey, IndexInfo,
-    ObjectKind, Result, ResultSet, SafeMode, TableRef, TlsMode, Value,
+    ObjectKind, Result, ResultSet, RowCheck, SafeMode, TableRef, TlsMode, Value,
     export::{FileWriter, Progress},
     tls,
 };
@@ -385,13 +386,18 @@ impl Driver for Postgres {
         result
     }
 
-    async fn commit(&self, statements: &[String]) -> Result<()> {
+    async fn commit(&self, checks: &[RowCheck], statements: &[String]) -> Result<()> {
         let client = self.client.lock().await;
         // If another session has a lock on a row, an error is better than an app that waits.
         client
             .batch_execute("BEGIN; SET LOCAL lock_timeout = '5s'")
             .await?;
         let result = async {
+            let mut conflicts = Conflicts::default();
+            for check in checks {
+                conflicts.add(check, run(&client, &check.sql, 1, NO_STOP).await?)?;
+            }
+            conflicts.finish()?;
             for statement in statements {
                 let result = run(&client, statement, 0, NO_STOP)
                     .await
