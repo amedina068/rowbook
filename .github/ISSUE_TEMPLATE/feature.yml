@@ -1,0 +1,23 @@
+name: Feature
+description: A task that is not possible, or that needs too many steps
+labels: [enhancement]
+body:
+  - type: textarea
+    id: task
+    attributes:
+      label: What do you want to do?
+      description: Describe the task, not the solution. How frequently do you do it?
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: How do you do it today?
+      description: In Rowbook, or in a different program.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea
+      description: How can it work without a new step for the other users? You can leave this empty.
