@@ -18,4 +18,11 @@ The pictures of the app are in `public/img`. They show the demo database of `qa/
 
 ## Deploy
 
-`site.yml` deploys `main` only if the variable `SITE_DEPLOY` of the repository is `true`. It also needs the secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. The first deploy makes the DNS record of `rowbook.amedina.me`.
+The site is at [rowbook.amedina.me](https://rowbook.amedina.me). To deploy it from your computer, sign in with `cf auth login`, and run:
+
+```sh
+scripts/deploy.sh --dry-run    # Try it without an upload
+scripts/deploy.sh
+```
+
+`site.yml` can also deploy each change of `main`. This is off. To turn it on, add the secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` to the repository, and set the variable `SITE_DEPLOY` to `true`.
