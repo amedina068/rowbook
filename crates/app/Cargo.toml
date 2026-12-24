@@ -2,6 +2,7 @@
 name = "rowbook"
 description = "Native database client for macOS."
 version.workspace = true
+publish = false
 edition.workspace = true
 license.workspace = true
 
