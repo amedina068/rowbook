@@ -1,0 +1,24 @@
+{
+  "name": "rowbook-site",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "node scripts/docs.mjs && nuxt dev",
+    "build": "node scripts/docs.mjs && nuxt generate && node scripts/postbuild.mjs && node scripts/check.mjs",
+    "test": "node --test scripts/worker.test.mjs",
+    "preview": "wrangler dev --port 8787 --infer-origin-from-routes=false"
+  },
+  "dependencies": {
+    "nuxt": "4.7.1",
+    "vue": "3.5.48"
+  },
+  "devDependencies": {
+    "highlight.js": "11.12.0",
+    "markdown-it": "14.3.3",
+    "typescript": "5.9.3",
+    "wrangler": "4.177.0"
+  }
+}

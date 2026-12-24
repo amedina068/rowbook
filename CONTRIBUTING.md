@@ -29,6 +29,8 @@ ROWBOOK_CONFIG_DIR=$(mktemp -d) cargo run -p rowbook
 | `crates/core` | Drivers, SQL, staged changes, connections, keychain, and the MCP server. No interface. |
 | `crates/app` | The interface, with GPUI |
 | `qa` | Manual tests with an isolated copy of the app |
+| `docs/guide` | The user guide. GitHub and the site show the same files. |
+| `site` | The site. [site/README.md](site/README.md) explains how to run it. |
 | `docs/PLAN.md` | Goals, principles, architecture, and next steps |
 
 Put logic in `crates/core`, because its tests do not need a window.
