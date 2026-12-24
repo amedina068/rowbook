@@ -2,6 +2,7 @@
 name = "rowbook-core"
 description = "Database drivers, SQL generation, and staged changes for Rowbook. No UI code."
 version.workspace = true
+publish = false
 edition.workspace = true
 license.workspace = true
 

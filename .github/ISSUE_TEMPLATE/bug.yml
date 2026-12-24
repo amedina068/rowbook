@@ -1,0 +1,51 @@
+name: Bug
+description: Something does not work as you expect
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Remove passwords, host names, and real data before you send this form.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      description: What do you do, step by step? Give the SQL or the table structure if it matters.
+      placeholder: |
+        1. Open a table with …
+        2. Select …
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happens, and what do you expect?
+      description: Add the text of the error, or a screenshot.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Rowbook version
+      description: In the menu Rowbook, select About Rowbook. For a build from source, give the commit.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: macOS version and processor
+      placeholder: macOS 26.1, M3
+    validations:
+      required: true
+  - type: dropdown
+    id: database
+    attributes:
+      label: Database
+      multiple: true
+      options: [PostgreSQL, MySQL, MariaDB, SQLite, It does not depend on the database]
+    validations:
+      required: true
+  - type: input
+    id: server
+    attributes:
+      label: Database version, and how you connect
+      placeholder: PostgreSQL 17, through SSH
