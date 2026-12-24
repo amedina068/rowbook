@@ -2,6 +2,8 @@
 
 A small, native database client for macOS. It is written in Rust and it is open source.
 
+[Site](https://rowbook.amedina.me) · [Docs](https://rowbook.amedina.me/docs) · [Download](https://github.com/amedina068/rowbook/releases/latest)
+
 ![A table with changes that are not saved](docs/images/light.png)
 
 ![A saved query and its results](docs/images/dark.png)
@@ -38,7 +40,7 @@ Rowbook has three goals:
 
 You need a Mac with Apple silicon and macOS 12 or later.
 
-1. Download `Rowbook.zip` from the latest [release](https://github.com/amedina068/rowbook/releases). If there is no release yet, use the last successful run in [Actions](https://github.com/amedina068/rowbook/actions).
+1. Download `Rowbook.zip` from the latest [release](https://github.com/amedina068/rowbook/releases).
 2. Unzip it, and move **Rowbook** to the Applications folder.
 3. Open it. macOS blocks the app, because it does not have an Apple signature yet.
 4. Open **System Settings > Privacy & Security**, and select **Open Anyway**.
