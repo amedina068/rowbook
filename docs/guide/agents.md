@@ -1,52 +1,54 @@
 # Use Rowbook with an AI agent
 
-Rowbook contains an [MCP](https://modelcontextprotocol.io) server, so Claude, ChatGPT, or another agent can read your databases. No database is shared by default.
+Give Claude, ChatGPT, or any [MCP](https://modelcontextprotocol.io) client read-only access to the connections you choose. Rowbook shares nothing by default.
 
 ## Connect Claude or ChatGPT
 
-1. Select **Connect Claude or ChatGPT** below the list of connections, or in the **File** menu.
+1. Select **Connect Claude or ChatGPT** below the list of connections.
 2. Select **Connect** for your app. Then quit that app and open it again.
-3. Turn on each database that you want to share.
-4. Ask, for example, "List my databases in Rowbook".
+3. Turn on the connections to share.
+4. Ask a question about your data, such as "Which customers have late orders in the shop database?"
 
-For Claude Code, select **Copy command** and paste the command in a terminal:
+For Claude Code, run:
 
 ```sh
 claude mcp add --scope user rowbook -- /Applications/Rowbook.app/Contents/MacOS/rowbook mcp
 ```
 
-Any other MCP client can start the same program with the argument `mcp`.
+Other MCP clients can start the same program with the argument `mcp`.
 
 ## What the agent can do
 
-| Tool | What it does |
+| Tool | Result |
 |---|---|
-| `list_connections` | Lists the connections that you share |
-| `list_tables` | Lists the tables of a connection |
-| `describe_table` | Gives the columns and the structure of a table |
-| `run_query` | Runs one read-only statement |
-| `suggest_query` | Puts a query in your list, with the title "Agent: …" |
+| `list_connections` | The connections that you share |
+| `list_tables` | The tables of a connection |
+| `describe_table` | The columns and the structure of a table |
+| `run_query` | The rows from one read-only statement |
+| `suggest_query` | A query in your list, with the title "Agent: …" |
 
-The agent cannot change data. A suggested query runs only if you run it, and Rowbook always asks before it changes data.
+A suggested query runs only when you run it. If it changes data, Rowbook asks first.
 
 ## Let the agent manage connections
 
-By default, an agent cannot change your list of connections. To permit it, turn on **Let agents manage connections** in the same dialog. Then you can ask, for example, "Add the database of this project to Rowbook".
+Turn on **Let agents manage connections** in the same dialog. Then "Add the database of this project to Rowbook" works.
 
-- The agent can add a connection. It can change or remove only a connection that you share.
-- The agent never sees a password, and it cannot save one. Type the password in Rowbook.
-- A new connection is not shared. Turn it on in the dialog if you want the agent to read it.
-- The agent cannot lower the TLS setting, remove SSH, or stop the question before changes. It also cannot remove a read-only connection.
-- If the agent removes a connection, its settings and queries go to the folder `removed`, next to the settings of Rowbook. If the agent changes the address, a copy of the old settings goes there. The old password is removed.
+This permission is off by default, and it has limits:
+
+- The agent can add connections. It can change or remove only the ones that you share.
+- It never sees or saves a password. You type the password in Rowbook.
+- A connection that it adds is not shared until you turn it on.
+- It cannot lower the TLS setting, remove SSH, or turn off the question before changes. It also cannot remove a read-only connection.
+- When it removes a connection, the settings and queries go to the folder `removed`, next to the settings of Rowbook. When it changes an address, a copy of the old settings goes there. In both cases, Rowbook deletes the saved password.
 
 CAUTION: Before you type a password in a connection that an agent added or changed, read the host.
 
 ## What the agent can read
 
-CAUTION: The agent sends the rows that it reads to its own service. Do not share a database with private data if you do not trust this service.
+CAUTION: The agent sends the rows that it reads to its provider. Do not share private data with a provider that you do not trust.
 
-The agent uses the database user of the connection. It can read **every database that this user can read**, not only the one that you selected. A read-only session also cannot stop each function that a server offers. For important data, use a database user that has only the `SELECT` permission.
+The agent signs in as the database user of the connection. It can read **every database that this user can read**, not only the one that you selected. A read-only session also cannot block every function that a server offers. For important data, create a database user that has only the `SELECT` permission.
 
-If you change the server, the user, or the database of a connection, Rowbook stops sharing it. Turn it on again if you want to share the new one.
+If you change the server, the user, or the database of a connection, sharing turns off.
 
-Any program that runs with your user account can also start `rowbook mcp` or change the settings files of Rowbook. The switches limit agents that use only MCP. They do not limit an agent that can run commands on your computer.
+These limits apply to agents that use only MCP. An agent that can run commands on your Mac can also change the settings files of Rowbook.

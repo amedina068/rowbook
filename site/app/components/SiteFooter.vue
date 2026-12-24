@@ -4,7 +4,7 @@ import { REPO } from '~~/content/site'
 
 <template>
   <footer class="bottom">
-    <p>Rowbook is open source under Apache-2.0.</p>
+    <p>Open source, Apache-2.0.</p>
     <nav aria-label="Footer">
       <a href="/docs/safety">Safety</a>
       <a href="/changelog">Changelog</a>

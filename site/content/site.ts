@@ -1,18 +1,18 @@
 export const HOST = 'rowbook.amedina.me'
 export const ORIGIN = `https://${HOST}`
 export const REPO = 'https://github.com/amedina068/rowbook'
-export const DEFINITION = 'Rowbook is a small, open source database client for macOS. It opens PostgreSQL, MySQL, MariaDB, and SQLite.'
+export const DEFINITION = 'Rowbook is a native Mac client for PostgreSQL, MySQL, MariaDB, and SQLite. Edit rows in place, and read the exact SQL before you save.'
 
 // The order of the docs. Each name is a file in docs/guide of this repository.
 export const guide = ['install', 'connect', 'tables', 'queries', 'import-export', 'agents', 'safety', 'shortcuts']
 
 export const tasks = [
-  ['Open any table', 'Type a part of its name.', '⌘P'],
-  ['Find a row', 'One word searches every column. The server does the work.', '⌘F'],
-  ['Fix a value', 'Type over it. The cell turns amber and waits.', '↵'],
-  ['Read the SQL, then save', 'One transaction. All of it, or none of it.', '⌘S'],
-  ['Follow a foreign key', 'From the order to the customer, and back.', '⌘↵'],
-  ['Check the structure', 'Columns, types, indexes, and keys.', '⌘D'],
-  ['Switch database', 'Your open query comes with you.', '⌘K'],
-  ['Get back that query from Tuesday', 'It opens. It does not run.', '⌘Y'],
+  ['Open a table', 'A few letters of its name are enough.', '⌘P'],
+  ['Find a row', 'Searches every column of the full table, on the server.', '⌘F'],
+  ['Fix a value', 'Type over it. It turns amber and stays on your Mac.', '↵'],
+  ['Review and save', 'You see the statements. They all commit, or none do.', '⌘S'],
+  ['Follow a foreign key', 'Jump from the order to its customer. ⌘[ takes you back.', '⌘↵'],
+  ['See the structure', 'Columns, types, indexes, and foreign keys.', '⌘D'],
+  ['Switch database', 'Same server, and your query stays open.', '⌘K'],
+  ['Find the query you ran on Tuesday', 'It opens in the editor. Nothing runs until you say so.', '⌘Y'],
 ] as const

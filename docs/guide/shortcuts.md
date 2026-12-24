@@ -1,6 +1,6 @@
 # Keyboard shortcuts
 
-You can do all the daily work from the keyboard. Start with `⌘P`.
+If you learn only one, learn `⌘P`. It opens any table and finds any command.
 
 ## Move
 
