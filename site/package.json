@@ -18,7 +18,7 @@
   "devDependencies": {
     "highlight.js": "11.13.0",
     "markdown-it": "15.2.1",
-    "typescript": "5.9.3",
+    "typescript": "7.1.2",
     "wrangler": "4.177.0"
   }
 }
