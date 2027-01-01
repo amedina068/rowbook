@@ -6514,7 +6514,7 @@ dependencies = [
 
 [[package]]
 name = "rowbook"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gpui-kit",
  "lsp-types",
@@ -6525,7 +6525,7 @@ dependencies = [
 
 [[package]]
 name = "rowbook-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "futures-util",
